@@ -55,9 +55,13 @@ async function triggerRescan() {
 // Claude's own quota reading, kept aside so switching back does not need another
 // fetch, and so Codex's panel can never be left showing Claude's figure.
 let lastClaudeLimits = null;
+// Human intent in this page, independent of the ask-again-on-reload URL policy.
+let chosenSource = null;
 
 function setSource(source) {
-  if (!SOURCES.includes(source) || source === selectedSource) return;
+  if (!SOURCES.includes(source)) return;
+  chosenSource = source;
+  if (source === selectedSource) return;
   selectedSource = source;
   renderSourceSwitch();
   updateURL();
@@ -336,6 +340,7 @@ function chooseSource(source) {
   const chooser = document.getElementById('source-chooser');
   if (chooser) chooser.hidden = true;
   selectedSource = source;
+  chosenSource = source;
   renderSourceSwitch();
   updateURL();
   return loadSource(source);
@@ -404,7 +409,7 @@ async function restoreStartupSnapshot() {
     sourceTurns = new Map(sources.filter(s => s && SOURCES.includes(s.source))
       .map(s => [s.source, s.turns]));
     availableSources = SOURCES.filter(s => (sourceTurns.get(s) || 0) > 0);
-    const fromLink = readURLSource();
+    const fromLink = chosenSource || readURLSource();
     // The saved source list can predate a newly used assistant. An explicit
     // link must never preview the other assistant just because that list is old.
     if (SOURCES.includes(fromLink)) selectedSource = fromLink;
@@ -564,7 +569,7 @@ async function start() {
   // reader's behalf forever after. The only thing that skips it now is a link
   // that names a source explicitly, which is an instruction from whoever made
   // the link rather than a preference inferred from a past visit.
-  const fromLink = readURLSource();
+  const fromLink = availableSources.includes(chosenSource) ? chosenSource : readURLSource();
   if (availableSources.includes(fromLink)) {
     selectedSource = fromLink;
   } else if (availableSources.length === 1) {
@@ -636,6 +641,14 @@ async function refreshPlanLimits() {
     // Freezing the age here would make a dead connection look like a fresh one —
     // the exact failure this whole mechanism exists to end.
     if (lastPlanInfo) renderPlanLimits(lastPlanInfo);
+  } finally {
+    if (rawData && renderedSource === selectedSource
+        && selectedRange === 'limit-week' && lastFilterBounds) {
+      const bounds = getRangeBounds(selectedRange);
+      if (bounds.start !== lastFilterBounds.start || bounds.end !== lastFilterBounds.end) {
+        applyFilter();
+      }
+    }
   }
 }
 

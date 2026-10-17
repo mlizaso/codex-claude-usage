@@ -24,8 +24,8 @@ from .transcripts import (
 )
 from . import codex_transcripts
 from .timestamps import (
-    register_timestamp_order, timestamp_compare, timestamp_max, timestamp_min,
-    timestamp_order,
+    parse_instant, register_timestamp_order, timestamp_compare, timestamp_max,
+    timestamp_min, timestamp_order,
 )
 from .db import (
     DB_PATH, PROCESSED_FILE_KEY_PREFIX, get_db, init_db, secure_db_permissions,
@@ -232,7 +232,11 @@ def record_limit_snapshot(conn, rows):
 
     Upsert the earliest observation rather than keeping the first row offered.
     Overlapping rollouts and imported directories can arrive in either order.
-    The parser also keeps the first record of a repeated level within a file.
+    The parser also keeps the earliest record of a repeated level within a file.
+
+    For Codex, ``fetched_at_ms`` separately retains the latest actual quota
+    observation. It must advance on repeated levels and survive earlier replays
+    without changing the series' earliest observation or metadata.
 
     Two details are load-bearing:
 
@@ -251,6 +255,7 @@ def record_limit_snapshot(conn, rows):
     try/except — and a limit row vanishing in silence is exactly the failure
     `route_limit_records` exists to make noisy.
     """
+    rows = list(rows)
     if not rows:
         return
     _register_timestamp_functions(conn)
@@ -265,7 +270,9 @@ def record_limit_snapshot(conn, rows):
             is_active     = excluded.is_active,
             resets_at     = excluded.resets_at,
             resets_at_order = excluded.resets_at_order,
-            fetched_at_ms = excluded.fetched_at_ms,
+            fetched_at_ms = CASE WHEN excluded.kind = 'codex'
+                THEN MAX(usage_limits_snapshots.fetched_at_ms, excluded.fetched_at_ms)
+                ELSE excluded.fetched_at_ms END,
             observed_at   = excluded.observed_at,
             observed_at_order = excluded.observed_at_order
         WHERE excluded.observed_at_order <
@@ -276,6 +283,12 @@ def record_limit_snapshot(conn, rows):
          timestamp_order(row[9]))
         for row in rows
     ])
+    conn.executemany("""
+        UPDATE usage_limits_snapshots SET fetched_at_ms = ?
+        WHERE kind = 'codex' AND grp = ? AND scope = ? AND resets_key = ?
+          AND percent = ? AND fetched_at_ms < ?
+    """, [(row[8], row[1], row[2], row[3], row[4], row[8])
+          for row in rows if row[0] == 'codex' and row[8] > 0])
 
 
 def codex_snapshot_rows(snapshots):
@@ -291,12 +304,14 @@ def codex_snapshot_rows(snapshots):
     Keyed like the Claude side on (window, percent), so re-reading an unchanged
     figure writes nothing and each new level costs exactly one row, stamped with
     the first moment that level was seen (see `record_limit_snapshot`).
+    ``fetched_at_ms`` separately carries its last actual quota observation.
     `resets_at` is floored to the minute for the same reason it is there: the raw
     value jitters by up to 26 seconds within one window, and the unrounded string
     would invent a new window on every read.
     """
     rows = []
     for snap in snapshots:
+        latest = parse_instant(snap.get("latest_observed_at", snap.get("observed_at")))
         epoch = snap.get("resets_at_epoch")
         if epoch:
             moment = datetime.fromtimestamp(epoch, timezone.utc).replace(second=0, microsecond=0)
@@ -313,7 +328,7 @@ def codex_snapshot_rows(snapshots):
             snap.get("severity", "") or "",
             1 if snap.get("is_active") else 0,
             resets_at,
-            0,                       # Codex has no fetchedAt: the record IS the observation
+            max(0, int(latest.timestamp() * 1000)) if latest is not None else 0,
             snap.get("observed_at", ""),
         ))
     return rows

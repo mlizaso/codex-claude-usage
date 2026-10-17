@@ -772,6 +772,25 @@ class TestQuotaSnapshots(CodexFixture):
         self.assertEqual(limits[0]["group"], "10080m")
         self.assertEqual(limits[0]["plan_type"], "pro")
 
+    def test_quota_observations_do_not_require_token_usage_info(self):
+        # Codex's TokenCountEvent carries independently optional info and
+        # rate_limits fields. A quota-only notification creates no turn.
+        for case in ("valid", "absent", "malformed"):
+            with self.subTest(case=case):
+                record = json.loads(_token_count(0, inp=0, out=0, percent=42))
+                record["payload"]["info"] = None
+                if case == "absent":
+                    del record["payload"]["rate_limits"]
+                elif case == "malformed":
+                    record["payload"]["rate_limits"]["primary"]["used_percent"] = True
+                _, turns, _, limits, _ = parse_jsonl_file(self.write([
+                    _session_meta(), json.dumps(record),
+                ], thread=case))
+                self.assertEqual(turns, [])
+                self.assertEqual(len(limits), 1 if case == "valid" else 0)
+                if limits:
+                    self.assertEqual(limits[0]["percent"], 42)
+
     def test_the_reset_time_survives_validation(self):
         """Regression: reset times are Unix epochs (~1.79e9) and were being
         rejected by the token-count bound (1e9), which collapsed every window in
@@ -1280,12 +1299,12 @@ class TestCodexQuotaProjection(CodexFixture):
     """Codex's quota comes off an append-only transcript, so unlike Claude's
     cache it yields a real series — including a window resetting."""
 
-    def _project(self):
+    def _project(self, now=None):
         import dashboard_data
         conn = sqlite3.connect(self.db)
         conn.row_factory = sqlite3.Row
         try:
-            return (dashboard_data.codex_limits_projection(conn),
+            return (dashboard_data.codex_limits_projection(conn, now=now),
                     dashboard_data.codex_limit_history(conn))
         finally:
             conn.close()
@@ -1298,6 +1317,90 @@ class TestCodexQuotaProjection(CodexFixture):
         projection, history = self._project()
         self.assertFalse(projection["available"])
         self.assertEqual(history, [])
+
+    def test_quota_less_appended_activity_does_not_refresh_the_reading(self):
+        self.write([_session_meta(), _turn_context("gpt-5.6-sol"),
+                    _token_count(1000, inp=10, out=1, percent=42,
+                                 timestamp="2026-08-05T10:00:10Z")])
+        self.scan()
+        self.write([_token_count(2000, inp=10, out=1,
+                                 timestamp="2026-08-05T10:00:20Z")], mtime=1_000_001)
+        self.scan()
+        now = datetime(2026, 8, 5, 10, 0, 30, tzinfo=timezone.utc)
+        projection, history = self._project(now=now)
+        self.assertEqual(projection["age_seconds"], 20)
+        self.assertEqual(len(history), 1)
+        # Legacy rows without an observation stamp are conservatively aged
+        # from their first actual reading, never from unrelated activity.
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("UPDATE usage_limits_snapshots SET fetched_at_ms = 0 "
+                         "WHERE kind = 'codex'")
+            conn.commit()
+        self.assertEqual(self._project(now=now)[0]["age_seconds"], 20)
+
+    def test_an_appended_zero_usage_quota_reading_refreshes_its_own_age(self):
+        self.write([_session_meta(), _turn_context("gpt-5.6-sol"),
+                    _token_count(1000, inp=10, out=1, percent=42,
+                                 timestamp="2026-08-05T10:00:10Z")])
+        self.scan()
+        self.write([_token_count(1000, inp=0, out=0, percent=42,
+                                 timestamp="2026-08-05T10:00:20Z")], mtime=1_000_001)
+        self.scan()
+        projection, history = self._project(
+            now=datetime(2026, 8, 5, 10, 0, 30, tzinfo=timezone.utc))
+        self.assertEqual(projection["age_seconds"], 10)
+        self.assertEqual(len(self.rows("SELECT * FROM turns")), 1)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(self.rows(
+            "SELECT observed_at FROM usage_limits_snapshots WHERE kind = 'codex'"),
+            [{"observed_at": "2026-08-05T10:00:10Z"}])
+
+    def test_quota_only_files_and_appends_preserve_earliest_and_latest_readings(self):
+        def quota_only(timestamp):
+            record = json.loads(_token_count(0, inp=0, out=0, percent=42,
+                                              timestamp=timestamp))
+            record["payload"]["info"] = None
+            return json.dumps(record)
+
+        path = self.write([_session_meta(), quota_only("2026-08-05T10:00:10Z")])
+        self.scan()
+        now = datetime(2026, 8, 5, 10, 0, 30, tzinfo=timezone.utc)
+        self.assertEqual(self._project(now=now)[0]["age_seconds"], 20)
+        self.write([quota_only("2026-08-05T10:00:20Z")], mtime=1_000_001)
+        self.scan()
+        projection, history = self._project(now=now)
+        self.assertEqual(projection["age_seconds"], 10)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(self.rows("SELECT * FROM turns"), [])
+        self.assertEqual(self.rows(
+            "SELECT observed_at FROM usage_limits_snapshots WHERE kind = 'codex'"),
+            [{"observed_at": "2026-08-05T10:00:10Z"}])
+        full = parse_jsonl_file(path)[3]
+        self.assertEqual(len(full), 1)
+        self.assertEqual(full[0]["observed_at"], "2026-08-05T10:00:10Z")
+        self.assertEqual(full[0]["latest_observed_at"], "2026-08-05T10:00:20Z")
+
+    def test_an_earlier_replayed_level_keeps_the_latest_actual_observation(self):
+        path = self.write([_session_meta(), _turn_context("gpt-5.6-sol"),
+                    _token_count(1000, inp=10, out=1, percent=42,
+                                 timestamp="2026-08-05T10:00:10Z"),
+                    _token_count(2000, inp=10, out=1, percent=42,
+                                 timestamp="2026-08-05T10:00:20Z")])
+        self.scan()
+        self.write([_token_count(3000, inp=10, out=1, percent=42,
+                                 timestamp="2026-08-05T10:00:05Z")], mtime=1_000_001)
+        self.scan()
+        projection, history = self._project(
+            now=datetime(2026, 8, 5, 10, 0, 30, tzinfo=timezone.utc))
+        self.assertEqual(projection["age_seconds"], 10)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(self.rows(
+            "SELECT observed_at FROM usage_limits_snapshots WHERE kind = 'codex'"),
+            [{"observed_at": "2026-08-05T10:00:05Z"}])
+        full = parse_jsonl_file(path)[3]
+        self.assertEqual(len(full), 1)
+        self.assertEqual(full[0]["observed_at"], "2026-08-05T10:00:05Z")
+        self.assertEqual(full[0]["latest_observed_at"], "2026-08-05T10:00:20Z")
 
     def test_the_newest_window_is_projected_in_the_claude_shape(self):
         """Same shape on purpose: one renderer draws either assistant."""
@@ -1314,6 +1417,47 @@ class TestCodexQuotaProjection(CodexFixture):
                       "scope", "is_active", "expired"):
             self.assertIn(field, window, "diverged from the Claude window shape")
         self.assertEqual(window["percent"], 42)
+
+    @requires_node
+    def test_a_real_codex_weekly_projection_drives_the_dashboard_range(self):
+        from unittest import mock
+
+        self.write([_session_meta(), _token_count(0, inp=0, out=0, percent=42,
+                                                 resets_at=1786536000)])
+        self.scan()
+        quota, _ = self._project(now=datetime(2026, 8, 6, tzinfo=timezone.utc))
+        script = r"""(async () => {
+const NativeDate = Date;
+globalThis.Date = class extends NativeDate {
+  constructor(...args) { super(...(args.length ? args : ['2026-08-06T00:00:00Z'])); }
+  static now() { return NativeDate.parse('2026-08-06T00:00:00Z'); }
+};
+const elements = new Map();
+document.getElementById = id => {
+  if (!elements.has(id)) elements.set(id, stubEl());
+  return elements.get(id);
+};
+globalThis.history = {state: null, replaceState() {}};
+window.location.search = '?source=codex&range=limit-week';
+const row = (day, input) => ({source: 'codex', model: 'gpt-5.6-sol', day, input,
+  output: 0, cache_read: 0, cache_creation: 0, turns: 1});
+const data = {generated_at: 'synthetic', all_models: ['gpt-5.6-sol'],
+  daily_by_model: [row('2026-08-01', 10), row('2026-08-05', 100)],
+  sessions_all: [], codex_limits: QUOTA_JSON};
+let input;
+renderStats = totals => { input = totals.input; };
+scheduleAutoRefresh = () => {}; startPlanLimitsPoll = () => {};
+apiFetch = async () => ({ok: true, json: async () => data});
+selectedSource = 'codex';
+await loadData('codex');
+console.log(JSON.stringify({input, bounds: getRangeBounds(selectedRange),
+  hidden: document.getElementById('range-limit-week').hidden}));
+})();""".replace("QUOTA_JSON", json.dumps(quota))
+        with mock.patch.dict(os.environ, {"TZ": "UTC"}):
+            got = run_js(script)
+        self.assertEqual(got["input"], 100)
+        self.assertEqual(got["bounds"], {"start": "2026-08-05", "end": "2026-08-12"})
+        self.assertFalse(got["hidden"])
 
     def test_a_window_keeps_its_highest_observation(self):
         """The projection reads MAX, not last-observed.
@@ -1406,8 +1550,8 @@ class TestCodexQuotaProjection(CodexFixture):
     def test_the_age_is_how_old_the_reading_is_not_how_long_the_level_has_held(self):
         """`age_seconds` answers "when did Codex last record a quota figure".
 
-        A quota level can stay constant while new turns arrive. Age must
-        consider the newest turn as well as the newest stored observation.
+        A quota level can stay constant while fresh quota readings arrive.
+        Their latest timestamp must be separate from the first-seen level.
 
         The fixture is the same two-rollout shape the storage half was measured
         on: the rollout that STARTED first sorts first and supplies the later
@@ -1436,7 +1580,7 @@ class TestCodexQuotaProjection(CodexFixture):
         finally:
             conn.close()
         self.assertEqual(projection["age_seconds"], 10,
-                         "aged from the series instead of from the newest turn")
+                         "aged from the series instead of the newest quota reading")
         # And the series itself keeps the moment the level was reached.
         self.assertEqual([r["observed_at"] for r in self.rows(
             "SELECT observed_at FROM usage_limits_snapshots WHERE kind = 'codex'")],

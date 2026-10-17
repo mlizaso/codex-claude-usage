@@ -108,7 +108,7 @@ def _row_value(row, key, default=0):
 _PRICING_SUM_KEYS = (
     "input", "output", "cache_read", "cache_creation", "cache_creation_1h",
     "long_input", "long_output", "long_cache_read", "long_cache_creation",
-    "long_cache_creation_1h", "reasoning", "turns", "dispatches",
+    "long_cache_creation_1h", "reasoning", "turns",
 )
 
 
@@ -777,7 +777,7 @@ def subagent_by_type(conn, source=None):
             {_long_token_sum('t.cache_read_tokens', 't.model')} as long_cache_read,
             {_long_token_sum('t.cache_creation_tokens', 't.model')} as long_cache_creation,
             {_long_token_sum('t.cache_creation_1h_tokens', 't.model')} as long_cache_creation_1h,
-            COUNT(DISTINCT t.agent_id)               as dispatches,
+            t.agent_id                              as agent_id,
             COUNT(*)                                 as turns
         FROM turns t
         LEFT JOIN agents a ON t.agent_id = a.agent_id
@@ -785,11 +785,19 @@ def subagent_by_type(conn, source=None):
         WHERE t.is_subagent = 1
 {_scope}        GROUP BY day, pricing_day, {AGENT_TYPE_EXPR},
                  COALESCE(NULLIF(t.source, ''), 'claude'),
-                 COALESCE(NULLIF(t.model, ''), 'unknown')
+                 COALESCE(NULLIF(t.model, ''), 'unknown'), t.agent_id
         ORDER BY day, {AGENT_TYPE_EXPR}, pricing_day
     """.format(_scope=_scope), _params).fetchall()
+    group_fields = ("day", "source", "agent_type", "model")
+    dispatch_ids = {}
+    for row in subagent_daily_rows:
+        key = tuple(row[field] for field in group_fields)
+        identities = dispatch_ids.setdefault(key, set())
+        # Match SQL COUNT(DISTINCT): NULL is absent; an empty id still counts.
+        if row["agent_id"] is not None:
+            identities.add(row["agent_id"])
     subagent_daily_rows = _merge_pricing_rows(
-        subagent_daily_rows, ("day", "source", "agent_type", "model"))
+        subagent_daily_rows, group_fields)
 
     subagent_by_type = [{
         "day":            _dashboard_text(r["day"]),
@@ -801,7 +809,7 @@ def subagent_by_type(conn, source=None):
         "cache_read":     _dashboard_number(r["cache_read"]),
         "cache_creation": _dashboard_number(r["cache_creation"]),
         "cache_creation_1h": _dashboard_number(r["cache_creation_1h"]),
-        "dispatches":     _dashboard_number(r["dispatches"]),
+        "dispatches":     len(dispatch_ids[tuple(r[field] for field in group_fields)]),
         "turns":          _dashboard_number(r["turns"]),
         **_cost_fields(r),
     } for r in subagent_daily_rows]

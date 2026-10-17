@@ -614,23 +614,17 @@ def codex_limits_projection(conn, now=None):
     renderer rather than two — the difference between the assistants is where the
     figures come from, not what they mean.
 
-    Where they genuinely differ is honesty about age. Claude's figure is a cache
-    Claude Code refreshes every few tens of minutes, so it can be stale in a way
-    the user cannot see. Codex stamps the state on every API response, so the
-    newest observation is exactly as old as the last scan — which is a fact this
-    page already knows and can state precisely.
-
-    Use the newest turn or quota observation to measure age. A snapshot
-    records the first time a percentage was observed, so its timestamp alone
-    stops advancing while that percentage stays constant. Observations without
-    a stored turn still count."""
+    A level's ``observed_at`` is its first sighting; ``fetched_at_ms`` separately
+    records its latest actual quota observation. Ordinary usage without a quota
+    reading cannot refresh that age. Older rows without the separate stamp
+    conservatively use the first known observation until rescanned."""
     _register_timestamp_order(conn)
     now = now or datetime.now(timezone.utc)
     rows = conn.execute("""
         SELECT grp, scope, resets_key, percent, severity, is_active, resets_at,
                COALESCE(NULLIF(resets_at_order, ''), timestamp_order(resets_at))
                    as resets_at_order,
-               observed_at,
+               observed_at, fetched_at_ms,
                COALESCE(NULLIF(observed_at_order, ''), timestamp_order(observed_at))
                    as observed_at_order
         FROM usage_limits_snapshots
@@ -646,8 +640,10 @@ def codex_limits_projection(conn, now=None):
     windows = {}
     newest = ""
     newest_order = ""
+    latest_reading_ms = 0
     plan = ""
     for row in rows:
+        latest_reading_ms = max(latest_reading_ms, _dashboard_number(row["fetched_at_ms"]))
         key = _dashboard_text(row["resets_key"])
         observed = _dashboard_text(row["observed_at"])
         observed_order = row["observed_at_order"]
@@ -687,21 +683,13 @@ def codex_limits_projection(conn, now=None):
         window.pop("_resets_order", None)
         kept.append(window)
 
-    # The last thing Codex actually recorded, which is what "as of N ago" on the
-    # panel claims to be reporting. `newest` above is only the newest instant the
-    # SERIES holds, and the series dates each level from when it was reached.
-    for row in conn.execute(
-            "SELECT timestamp, COALESCE(NULLIF(timestamp_order, ''), "
-            "timestamp_order(timestamp)) as timestamp_order "
-            "FROM turns WHERE source = 'codex'"):
-        raw = _dashboard_text(row[0])
-        if not newest or row[1] > newest_order:
-            newest, newest_order = raw, row[1]
-
     age = None
     observed_at = _parse_utc(newest)
     if observed_at is not None:
         age = max(0, int((now - observed_at).total_seconds()))
+    if latest_reading_ms:
+        reading_age = max(0, int(now.timestamp() - latest_reading_ms / 1000))
+        age = reading_age if age is None else min(age, reading_age)
     # Through the SAME describer the Claude side and the standalone limits
     # server use, so a Codex window carries a key, a label and its configured
     # thresholds in the identical shape. The source is part of the key, which is

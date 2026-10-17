@@ -555,6 +555,28 @@ class TestThresholdPutCannotSilentlyEraseSettings(_LocalServer):
         self.assertIn(b" 500 ", status_line(response))
         self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
 
+    def test_strict_patch_refusals_preserve_every_original_byte(self):
+        target, redirect = self.redirected()
+        full = {f"window{n:03}": [80]
+                for n in range(limits_core.MAX_TRACKED_WINDOWS)}
+        cases = [
+            ({"claude:session": [30]}, {"claude:session": [1, True]}, 400),
+            ({"claude:session": [30]}, {"claude:session": [True, 1]}, 400),
+            (full, {"added": [60], "window000": [30]}, 500),
+        ]
+        with redirect:
+            for original, update, status in cases:
+                with self.subTest(update=update):
+                    limits_core.write_thresholds(original)
+                    before = target.read_bytes()
+                    body = json.dumps({"thresholds": update}).encode("utf-8")
+                    response = self.request(
+                        "/api/limits/thresholds", body,
+                        f"Content-Length: {len(body)}\r\n".encode("ascii"),
+                        method="PATCH")
+                    self.assertIn(f" {status} ".encode("ascii"), status_line(response))
+                    self.assertEqual(target.read_bytes(), before)
+
 
 class TestAssetsResolveInEveryInstalledLayout(unittest.TestCase):
     """`pip install --user` and `--prefix=X` put the module under one prefix and
@@ -1660,7 +1682,7 @@ class TestOneBadTimestampCannotBlankTheWholePage(unittest.TestCase):
             "INSERT INTO usage_limits_snapshots (kind, grp, scope, resets_key,"
             " percent, severity, is_active, resets_at, observed_at)"
             " VALUES ('codex', '10080m', '', '2026-08-16T10:23', 42, '', 1,"
-            " '2026-08-16T10:23:00+00:00', '2026-08-05T10:00:01.000Z')")
+            " '2026-08-16T10:23:00+00:00', ?)", (timestamp,))
         conn.commit()
 
     def test_the_parser_never_raises_as_its_docstring_promises(self):
@@ -1690,9 +1712,8 @@ class TestOneBadTimestampCannotBlankTheWholePage(unittest.TestCase):
     def test_a_codex_turn_stamped_past_the_end_of_time_still_serves_the_page(self):
         """End to end through the real payload assembler, not the parser alone.
 
-        The year-9999 row is what `MAX(timestamp)` selects — lexicographically
-        it beats every real 2026 one — so this is the row the projection ages
-        from on every poll."""
+        Both usage and its quota observation carry the unplaceable instant.
+        Quota age comes from the actual reading, independently of turns."""
         conn = self._connect()
         self._seed_codex(conn, OVERFLOWING_INSTANTS[0])
         payload = dashboard_data._collect_dashboard_data(conn)
@@ -1700,6 +1721,19 @@ class TestOneBadTimestampCannotBlankTheWholePage(unittest.TestCase):
         self.assertTrue(payload["codex_limits"]["available"])
         self.assertIsNone(payload["codex_limits"]["age_seconds"],
                           "an unplaceable reading has no age, and says so")
+
+    def test_an_unplaceable_turn_does_not_hide_a_valid_quota_reading_age(self):
+        conn = self._connect()
+        self._seed_codex(conn, OVERFLOWING_INSTANTS[0])
+        conn.execute("UPDATE usage_limits_snapshots SET observed_at = ?",
+                     ("2026-08-05T10:00:01Z",))
+        conn.commit()
+        with mock.patch.object(dashboard_data, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 8, 5, 10, 0, 21, tzinfo=timezone.utc)
+            payload = dashboard_data._collect_dashboard_data(conn)
+        self.assertIn("daily_by_model", payload)
+        self.assertTrue(payload["codex_limits"]["available"])
+        self.assertEqual(payload["codex_limits"]["age_seconds"], 20)
 
     def test_a_claude_turn_stamped_past_the_end_of_time_still_serves_the_page(self):
         """The other door, and the one reachable from the format the

@@ -29,14 +29,16 @@ function rangeIncludesToday(range) {
 //
 // `weekly` is chosen by GROUP, not by kind: the live endpoint calls the
 // all-models window `weekly_all` and the cache has called it `seven_day`, while
-// both report `group: 'weekly'`. Keying on the kind would have this option
+// both report `group: 'weekly'`. Codex reports the same duration as `10080m`.
+// Keying on the kind would have this option
 // break the next time the upstream name changes -- the same trap the window
 // identity work exists to avoid. A model-SCOPED weekly is skipped: it measures
 // one model, not the week.
 function weeklyLimitBounds(info) {
   const windows = (info && info.windows) || [];
-  const weekly = windows.find(w => w && w.group === 'weekly' && !w.scope)
-    || windows.find(w => w && w.group === 'weekly');
+  const isWeekly = w => w && (w.group === 'weekly' || w.group === '10080m');
+  const weekly = windows.find(w => isWeekly(w) && !w.scope)
+    || windows.find(isWeekly);
   if (!weekly || !weekly.resets_at) return null;
   const end = new Date(weekly.window_end || weekly.resets_at);
   if (!Number.isFinite(end.getTime())) return null;

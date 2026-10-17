@@ -13,8 +13,10 @@ rather than a Python restatement of it.
 """
 
 import json
+import os
 import re
 import unittest
+from unittest import mock
 
 from pricing import PRICING, calc_cost
 
@@ -32,6 +34,137 @@ HAIKU = "claude-haiku-4-5"    # $1 / $5 — exactly 5x cheaper than opus
 
 BOTH_SOURCES = [{"source": "claude", "turns": 10},
                 {"source": "codex", "turns": 20}]
+
+
+@requires_node
+class TestExplicitEmptyModelSelection(unittest.TestCase):
+    def test_the_written_selection_round_trips_including_none(self):
+        got = run_js(r"""
+const all = ['claude-opus-4-8', 'claude-haiku-4-5'];
+window.location.pathname = '/';
+let written;
+globalThis.history = {replaceState: (_state, _unused, url) => { written = url; }};
+document.querySelectorAll = () => all.map(value => ({value}));
+const restored = [];
+for (const selection of [[], [all[0]], all]) {
+  selectedModels = new Set(selection);
+  updateURL();
+  window.location.search = new URL(written, 'http://localhost').search;
+  restored.push([...readURLModels(all)]);
+}
+window.location.search = '?models=removed-model';
+console.log(JSON.stringify({restored, stale: [...readURLModels(all)]}));
+""")
+        self.assertEqual(got["restored"], [[], [OPUS], [OPUS, HAIKU]])
+        self.assertEqual(got["stale"], [OPUS, HAIKU])
+
+
+_WEEKLY_READING = r"""
+let currentTime = '2026-10-17T12:00:00Z';
+const OriginalDate = Date;
+globalThis.Date = class extends OriginalDate {
+  constructor(...args) { super(...(args.length ? args : [currentTime])); }
+  static now() { return OriginalDate.parse(currentTime); }
+};
+const limits = (reset, group = 'weekly') => ({available: true, source: 'claude', windows: [
+  {kind: group === 'weekly' ? 'weekly_all' : group, group, resets_at: reset, percent: 10}
+]});
+const payload = source => {
+  const model = source === 'claude' ? 'claude-opus-4-8' : 'gpt-5.6-sol';
+  const row = (day, input) => ({source, model, day, input, output: 0,
+    cache_read: 0, cache_creation: 0, cache_creation_1h: 0, turns: 1});
+  return {all_models: [model], daily_by_model: [row('2026-10-12', 100),
+      row('2026-10-14', 200), row('2026-10-16', 400)], sessions_all: [],
+    generated_at: 'synthetic', subscription_limits: limits('2026-10-20T00:00:00Z'),
+    codex_limits: {...limits('2026-10-22T00:00:00Z', '10080m'), source: 'codex'}};
+};
+window.location.search = '?range=limit-week';
+const paints = [];
+renderStats = (totals, label) => paints.push({input: totals.input, label});
+"""
+
+
+@requires_node
+class TestWeeklyRangeUsesCurrentReading(unittest.TestCase):
+    def drive(self, script):
+        # Intl formatters capture their zone when the app is first evaluated.
+        with mock.patch.dict(os.environ, {"TZ": "UTC"}):
+            return run_js(script)
+
+    def test_weekly_groups_prefer_all_models_and_reject_other_durations(self):
+        got = self.drive(_WEEKLY_READING + r"""
+const scoped = {...limits('2026-10-23T00:00:00Z').windows[0], scope: 'model'};
+const unscoped = limits('2026-10-22T00:00:00Z', '10080m').windows[0];
+console.log(JSON.stringify({
+  short: weeklyLimitBounds(limits('2026-10-22T00:00:00Z', '300m')),
+  near: weeklyLimitBounds(limits('2026-10-22T00:00:00Z', '10079m')),
+  scoped: weeklyLimitBounds({windows: [scoped]}),
+  preferred: weeklyLimitBounds({windows: [scoped, unscoped]}),
+  reversed: weeklyLimitBounds({windows: [unscoped, scoped]})
+}));
+""")
+        self.assertIsNone(got["short"])
+        self.assertIsNone(got["near"])
+        self.assertEqual(got["scoped"], {"start": "2026-10-16", "end": "2026-10-23"})
+        expected = {"start": "2026-10-15", "end": "2026-10-22"}
+        self.assertEqual(got["preferred"], expected)
+        self.assertEqual(got["reversed"], expected)
+
+    def test_initial_load_and_cached_source_switch_use_their_own_window(self):
+        got = self.drive("(async () => {\n" + _WEEKLY_READING + r"""
+publishData('claude', payload('claude'));
+selectedSource = 'codex';
+publishData('codex', payload('codex'));
+selectedSource = 'claude';
+await loadSource('claude');
+console.log(JSON.stringify(paints));
+})();""")
+        self.assertEqual([paint["input"] for paint in got], [600, 400, 600])
+        for paint, start in zip(got, ("Oct 13", "Oct 15", "Oct 13")):
+            self.assertIn(start, paint["label"])
+
+    def test_quota_polls_recompute_only_when_the_active_weekly_bounds_change(self):
+        got = self.drive("(async () => {\n" + _WEEKLY_READING + r"""
+publishData('claude', payload('claude'));
+let next = limits('2026-10-20T00:00:00Z');
+apiFetch = async () => ({ok: true, json: async () => next});
+await refreshPlanLimits();
+const unchanged = paints.length;
+next = limits('2026-10-22T00:00:00Z');
+await refreshPlanLimits();
+const changed = paints.length;
+selectedRange = '7d';
+next = limits('2026-10-23T00:00:00Z');
+await refreshPlanLimits();
+console.log(JSON.stringify({paints, unchanged, changed, ordinary: paints.length}));
+})();""")
+        self.assertEqual(got["unchanged"], 1)
+        self.assertEqual(got["changed"], 2)
+        self.assertEqual(got["ordinary"], 2)
+        self.assertEqual([paint["input"] for paint in got["paints"]], [600, 400])
+
+    def test_a_clock_only_reset_recomputes_the_weekly_selection(self):
+        got = self.drive("(async () => {\n" + _WEEKLY_READING + r"""
+publishData('claude', payload('claude'));
+currentTime = '2026-10-20T01:00:00Z';
+apiFetch = async () => ({ok: true,
+  json: async () => limits('2026-10-20T00:00:00Z')});
+await refreshPlanLimits();
+console.log(JSON.stringify(paints));
+})();""")
+        self.assertEqual([paint["input"] for paint in got], [600, 0])
+
+    def test_codex_window_rollover_still_updates_when_the_claude_poll_fails(self):
+        got = self.drive("(async () => {\n" + _WEEKLY_READING + r"""
+selectedSource = 'codex';
+publishData('codex', payload('codex'));
+currentTime = '2026-10-22T01:00:00Z';
+apiFetch = async () => { throw new Error('offline'); };
+await refreshPlanLimits();
+console.log(JSON.stringify({paints, source: lastPlanInfo.source}));
+})();""")
+        self.assertEqual([paint["input"] for paint in got["paints"]], [400, 0])
+        self.assertEqual(got["source"], "codex")
 
 # Boots the real `start()` against a real `history` object — one that stores the
 # state `replaceState` is given and hands it back through `history.state`, which

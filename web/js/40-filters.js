@@ -44,7 +44,8 @@ function shortModelName(m) {
 
 function readURLModels(allModels) {
   const param = new URLSearchParams(window.location.search).get('models');
-  if (!param) return defaultModelSelection(allModels);
+  if (param === null) return defaultModelSelection(allModels);
+  if (param === '') return new Set();
   const fromURL = new Set(param.split(',').map(s => s.trim()).filter(Boolean));
   const kept = allModels.filter(m => fromURL.has(m));
   // A list that matches nothing here is a list for a different source (or a
@@ -616,10 +617,18 @@ function mergeCostBuckets(buckets, extra) {
   return total;
 }
 
+// Keep the bounds used by the projections, including across clock-only resets.
+let lastFilterBounds = null;
+
 function applyFilter() {
   if (!rawData) return;
 
+  // The quota window must belong to this source before any range is derived.
+  applyPlanLimits(selectedSource === 'codex'
+    ? (rawData.codex_limits || { available: false, reason: 'no_codex_usage' })
+    : lastClaudeLimits);
   const { start, end } = getRangeBounds(selectedRange);
+  lastFilterBounds = { start, end };
 
   // Filter daily rows by model + date range
   const filteredDaily = (rawData.daily_by_model || []).filter(r =>
@@ -986,12 +995,6 @@ function applyFilter() {
   const limitIncidents = (rawData.limit_incidents || []).filter(i =>
     (!start || i.day >= start) && (!end || i.day <= end));
 
-  // Each assistant reports its own quota, from a different place: Claude's from
-  // its local cache, Codex's from the transcript series. One renderer, because
-  // they mean the same thing to the reader.
-  applyPlanLimits(selectedSource === 'codex'
-    ? (rawData.codex_limits || { available: false, reason: 'no_codex_usage' })
-    : lastClaudeLimits);
   sourceIsPriced = totals.billable;
   renderStats(totals, rangeLabelFull);
   renderLimits(limitIncidents);

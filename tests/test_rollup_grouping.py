@@ -22,7 +22,9 @@ raises `TypeError`, which the incident loop did not catch. Nothing in
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 import rollups
 from db import init_db
@@ -63,6 +65,30 @@ class _RollupFixture(unittest.TestCase):
 
 class TestSubagentByTypeGrouping(_RollupFixture):
     """`subagent_by_type` must group by the label it displays."""
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "local timezone switching needs tzset")
+    def test_dispatches_are_distinct_across_hidden_pricing_days(self):
+        try:
+            with mock.patch.dict(os.environ, {"TZ": "Etc/GMT+5"}):
+                time.tzset()
+                cases = [(["one", "one"], 1), (["one", "two"], 2),
+                         ([None, None], 0), (["", ""], 1), ([None, ""], 1)]
+                for ids, expected in cases:
+                    with self.subTest(ids=ids):
+                        self.conn.execute("DELETE FROM turns")
+                        for agent, output, timestamp in zip(ids, (100, 200), (
+                                "2026-08-01T23:00:00Z", "2026-08-02T01:00:00Z")):
+                            self.add_subagent_turn(
+                                agent, output, ts=timestamp, model="claude-haiku-4-5")
+                        rows = rollups.subagent_by_type(self.conn)
+                        self.assertEqual(len(rows), 1)
+                        self.assertEqual(rows[0]["day"], "2026-08-01")
+                        self.assertEqual(rows[0]["dispatches"], expected)
+                        self.assertEqual(rows[0]["turns"], 2)
+                        self.assertEqual(rows[0]["output"], 300)
+                        self.assertAlmostEqual(rows[0]["cost"], 0.0015)
+        finally:
+            time.tzset()
 
     def test_auto_compact_and_unknown_are_not_merged(self):
         """Two dispatches with no `agents` row are two different types.

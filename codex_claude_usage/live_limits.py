@@ -681,7 +681,11 @@ def fetch_utilization(env=None, timeout=TIMEOUT_SECONDS, opener=None, runner=Non
     token = resolve_token(environ, runner=runner)
     if not _valid_bearer_token(token):
         return None
-    request = urllib.request.Request(url, method="GET")
+    try:
+        request = urllib.request.Request(url, method="GET")
+    except ValueError:
+        # A malformed HTTPS override fails before the transport's fallback.
+        return None
     request.add_header("Authorization", f"Bearer {token}")
     request.add_header("Accept", "application/json")
     # Named so a support engineer reading Anthropic's logs can tell this apart

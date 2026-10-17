@@ -21,6 +21,7 @@ DOM = r"""
 const elements = new Map();
 window.location.pathname = '/';
 globalThis.history = {replaceState(state, unused, path) {
+  this.state = state;
   const url = new URL(path, window.location.href);
   window.location.href = url.href;
   window.location.search = url.search;
@@ -183,14 +184,31 @@ class TestSavedFirstStartup(unittest.TestCase):
           const preview = state();
           scan.resolve(reply({new: 0}));
           await boot; await choice;
-          console.log(JSON.stringify({chooser, beforeChoice, preview, after: state(), calls}));
+          console.log(JSON.stringify({chooser, beforeChoice, preview, after: state(), calls,
+            selectedSource, chooserVisible: !element('source-chooser').hidden}));
         """)
         self.assertTrue(got["chooser"])
         self.assertIsNone(got["beforeChoice"])
         self.assertEqual(got["preview"]["marker"], "saved codex")
         self.assertEqual(got["preview"]["source"], "codex")
         self.assertEqual(got["after"]["marker"], "fresh codex")
+        self.assertEqual(got["selectedSource"], "codex")
+        self.assertEqual(got["after"]["source"], "codex")
+        self.assertFalse(got["chooserVisible"])
         self.assertFalse(any("?source=claude" in call for call in got["calls"]))
+
+    def test_an_inferred_single_source_preview_does_not_answer_a_later_choice(self):
+        got = self.drive(r"""
+          const boot = bootDashboard(); await settle();
+          const preview = state();
+          sources.push({source: 'codex', turns: 6});
+          scan.resolve(reply({new: 0}));
+          await boot;
+          console.log(JSON.stringify({preview,
+            chooserVisible: !element('source-chooser').hidden}));
+        """)
+        self.assertEqual(got["preview"]["marker"], "saved")
+        self.assertTrue(got["chooserVisible"])
 
     def test_late_snapshot_cannot_replace_fresh_data(self):
         got = self.drive(r"""

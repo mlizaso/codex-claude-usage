@@ -432,7 +432,7 @@ class LimitsHTTPServer(LoopbackHTTPServer):
             socket_timeout=lambda: HTTP_SOCKET_TIMEOUT_SECONDS,
             request_read_budget=lambda: HTTP_REQUEST_READ_BUDGET_SECONDS,
             overload_body=(
-                b'{"error": "too many concurrent connections; retry shortly}'
+                b'{"error": "too many concurrent connections; retry shortly"}'
             ),
         )
 

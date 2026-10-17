@@ -71,7 +71,7 @@ from .transcripts import (
     _oversized_line_lost,
     project_name_from_cwd,
 )
-from .timestamps import timestamp_max, timestamp_min
+from .timestamps import parse_instant, timestamp_compare, timestamp_max, timestamp_min
 
 # Skip JSON decoding for lines that cannot contain a supported usage or
 # metadata record. Prompt, response and tool-output bodies are not needed by
@@ -520,6 +520,24 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
                     if ptype != "token_count":
                         continue
 
+                    # Quota updates can arrive before any token usage info.
+                    snapshot = _limit_snapshot(payload.get("rate_limits"), timestamp)
+                    if snapshot is not None:
+                        # Keep the earliest level and latest reading separately.
+                        key = (snapshot["kind"], snapshot["group"],
+                               snapshot["percent"], snapshot["resets_at_epoch"])
+                        previous = limit_events.get(key)
+                        latest = timestamp
+                        if previous is not None:
+                            latest = previous.get("latest_observed_at", previous["observed_at"])
+                            if parse_instant(timestamp) is not None:
+                                latest = (timestamp_max(latest, timestamp)
+                                          if parse_instant(latest) is not None else timestamp)
+                            if timestamp_compare(timestamp, previous["observed_at"]) >= 0:
+                                snapshot = previous
+                        snapshot["latest_observed_at"] = latest
+                        limit_events[key] = snapshot
+
                     info = payload.get("info")
                     if not isinstance(info, dict):
                         continue
@@ -532,14 +550,6 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
                     cumulative = _cumulative_total(info.get("total_token_usage"))
                     if usage is None or cumulative is None:
                         continue
-
-                    snapshot = _limit_snapshot(payload.get("rate_limits"), timestamp)
-                    if snapshot is not None:
-                        # Keep the first observation of each (window, percent) key. Repeated
-                        # observations must not move the instant when the level was reached.
-                        limit_events.setdefault(
-                            (snapshot["kind"], snapshot["group"],
-                             snapshot["percent"], snapshot["resets_at_epoch"]), snapshot)
 
                     billable = (usage["input_tokens"] + usage["output_tokens"]
                                 + usage["cache_read_tokens"] + usage["cache_creation_tokens"])

@@ -473,6 +473,21 @@ class TestAFailureFallsBackRatherThanBreaking(unittest.TestCase):
         self.assertIsNone(live_limits.fetch_utilization(
             env=dict(LIVE_ENV), opener=_opener(SAMPLE, status=401)))
 
+    def test_malformed_https_urls_preserve_the_cache_without_opening_a_connection(self):
+        def must_not_open(request, timeout=None):
+            self.fail("a malformed URL reached the network transport")
+
+        config = {"cachedUsageUtilization": {"marker": True}}
+        for url in ("https://[", "https://[invalid]"):
+            with self.subTest(url=url):
+                env = dict(LIVE_ENV, CODEX_CLAUDE_USAGE_LIMITS_URL=url)
+                self.assertIsNone(live_limits.fetch_utilization(
+                    env=env, opener=must_not_open))
+                merged, source = live_limits.config_with_live_limits(
+                    config, env=env, opener=must_not_open)
+                self.assertIs(merged, config)
+                self.assertEqual(source, "cache")
+
     def test_malformed_json_answers_none(self):
         self.assertIsNone(live_limits.fetch_utilization(
             env=dict(LIVE_ENV), opener=_opener(b"{not json")))

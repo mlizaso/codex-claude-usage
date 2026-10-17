@@ -589,6 +589,31 @@ class TestThresholdsRoundTripAndAreOwnerOnly(_Thresholds):
         self.assertIsNone(limits_core.update_thresholds({}))
         self.assertEqual(limits_core.read_thresholds(), old)
 
+    def test_invalid_patch_values_preserve_the_original_file_bytes(self):
+        limits_core.write_thresholds({"claude:session": [30]})
+        target = limits_core.thresholds_path()
+        before = target.read_bytes()
+        for values in ([999], [50, 999], [1, True], [True, 1]):
+            with self.subTest(values=values):
+                self.assertIsNone(limits_core.update_thresholds(
+                    {"claude:session": values}))
+                self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(limits_core.update_thresholds(
+            {"claude:session": [1, 1.0]}), {"claude:session": [1]})
+
+    def test_a_patch_at_capacity_is_atomic_and_existing_windows_remain_editable(self):
+        original = {f"window{n:03}": [80]
+                    for n in range(limits_core.MAX_TRACKED_WINDOWS)}
+        limits_core.write_thresholds(original)
+        target = limits_core.thresholds_path()
+        before = target.read_bytes()
+        self.assertIsNone(limits_core.update_thresholds(
+            {"added": [60], "window000": [30]}))
+        self.assertEqual(target.read_bytes(), before)
+        expected = dict(original, window000=[30])
+        self.assertEqual(limits_core.update_thresholds({"window000": [30]}), expected)
+        self.assertEqual(limits_core.read_thresholds(), expected)
+
     @unittest.skipUnless(os.name == "posix", "POSIX modes only")
     def test_the_file_is_owner_only(self):
         limits_core.write_thresholds({"claude:session": [30]})
@@ -898,6 +923,33 @@ class TestTheSmallServerIsActuallySmall(unittest.TestCase):
 
 
 class TestTheSmallServerBoundsConnections(unittest.TestCase):
+    def test_an_overload_response_is_complete_json(self):
+        server = limits_server.LimitsHTTPServer(
+            ("127.0.0.1", 0), limits_server.LimitsHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        held = 0
+        conn = http.client.HTTPConnection(*server.server_address, timeout=2)
+        try:
+            while server._request_slots.acquire(blocking=False):
+                held += 1
+            conn.request("GET", "/healthz")
+            response = conn.getresponse()
+            body = response.read()
+            self.assertEqual(response.status, 503)
+            self.assertEqual(response.getheader("Content-Type"), "application/json")
+            self.assertEqual(int(response.getheader("Content-Length")), len(body))
+            self.assertEqual(response.getheader("Retry-After"), "1")
+            self.assertEqual(json.loads(body), {
+                "error": "too many concurrent connections; retry shortly"})
+        finally:
+            conn.close()
+            for _ in range(held):
+                server._request_slots.release()
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
     def test_saturation_is_a_503_and_partial_requests_are_reclaimed(self):
         with mock.patch.object(limits_server, "MAX_HTTP_CONNECTIONS", 2):
             server = limits_server.LimitsHTTPServer(
@@ -1250,7 +1302,8 @@ class TestTheServerRefusesWhatItShould(_Thresholds):
         been written yet.
         """
         limits_core.write_thresholds({"claude:session": [30]})
-        for bad in ([999], ["abc"], [0], [101], [50, 999], [True]):
+        for bad in ([999], ["abc"], [0], [101], [50, 999], [True],
+                    [1, True], [True, 1]):
             with self.subTest(bad=bad):
                 status, _ = self.call("PATCH", "/api/limits/thresholds",
                                       {"thresholds": {"claude:session": bad}})
@@ -1264,13 +1317,24 @@ class TestTheServerRefusesWhatItShould(_Thresholds):
         are not discards, and an empty list is the documented way to disable a
         window. Rejecting these would break ordinary saves."""
         for good, stored in (([50, 50], [50]), ([90, 50], [50, 90]),
-                             ([50.0], [50]), ([], [])):
+                             ([50.0], [50]), ([1, 1.0], [1]), ([], [])):
             with self.subTest(good=good):
                 status, _ = self.call("PATCH", "/api/limits/thresholds",
                                       {"thresholds": {"claude:session": good}})
                 self.assertEqual(200, status)
                 self.assertEqual(limits_core.read_thresholds()["claude:session"],
                                  stored)
+
+    def test_a_patch_cannot_partially_apply_at_window_capacity(self):
+        original = {f"window{n:03}": [80]
+                    for n in range(limits_core.MAX_TRACKED_WINDOWS)}
+        limits_core.write_thresholds(original)
+        target = limits_core.thresholds_path()
+        before = target.read_bytes()
+        status, _ = self.call("PATCH", "/api/limits/thresholds",
+                              {"added": [60], "window000": [30]})
+        self.assertEqual(status, 500)
+        self.assertEqual(target.read_bytes(), before)
 
     def test_a_bare_mapping_is_accepted_as_well_as_the_wrapped_one(self):
         """The GET answers `{"thresholds": ...}`, so a client round-tripping

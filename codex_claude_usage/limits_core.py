@@ -451,7 +451,7 @@ def patch_discarded_anything(submitted, cleaned):
             return True
         kept = cleaned.get(key, [])
         for value in values:
-            if value not in kept:
+            if isinstance(value, bool) or value not in kept:
                 return True
     return False
 
@@ -622,7 +622,7 @@ def update_thresholds(updates, path=None):
     cleaned = normalize_thresholds(updates)
     # PATCH is stricter than a tolerant file read: silently dropping a key
     # would let the HTTP endpoint claim success for an edit it did not apply.
-    if len(cleaned) != len(updates) or set(cleaned) != set(updates):
+    if patch_discarded_anything(updates, cleaned):
         return None
     with _THRESHOLD_WRITE_LOCK:
         with _threshold_file_lock(path) as locked:
@@ -630,6 +630,9 @@ def update_thresholds(updates, path=None):
                 return None
             current = read_thresholds(path)
             current.update(cleaned)
+            # A strict merge cannot let the tolerant writer truncate an edit.
+            if len(current) > MAX_TRACKED_WINDOWS:
+                return None
             return _write_thresholds_unlocked(current, path)
 
 
