@@ -83,6 +83,8 @@ def _register_timestamp_functions(conn):
     conn.create_function(
         "timestamp_is_later", 2,
         lambda incoming, stored: timestamp_compare(incoming, stored) > 0)
+    conn.create_function("codex_observed_earlier", 2,
+                         codex_transcripts.earlier_usage_observation)
 
 def _model_priority(model):
     """Return a priority score for a model name (higher = more capable)."""
@@ -597,20 +599,17 @@ _MORE_COMPLETE = f"""
                  AND excluded.is_subagent IS turns.is_subagent
                  AND excluded.agent_id    IS turns.agent_id)"""
 
-# Codex child rollouts replay their ancestor's cumulative token history. The
-# lineage-scoped message id correctly makes those copies conflict, but path
-# order is not chronological during a daylight-saving fall-back: a child opened
-# in the repeated hour can sort before its parent. In that one ordering, generic
-# first-writer-wins attribution assigns the parent's work to the child forever.
-# A non-subagent copy of one Codex lineage id is the producer; a subagent copy is
-# its replay. Prefer the producer whichever file was discovered first. Keep this
-# source-specific: Claude's cross-transcript duplicates have a different shape
-# and retain the generic first-writer rule.
+# A root rollout takes precedence over child replays. Among descendants that
+# recorded the same response, the producer observed it before its descendants
+# replayed it. This also repairs a later copy already stored for the same agent.
 _PREFER_CODEX_PRODUCER = """
                 turns.source = 'codex'
-            AND excluded.source = 'codex'
-            AND turns.is_subagent = 1
-            AND excluded.is_subagent = 0"""
+            AND ((turns.is_subagent = 1 AND excluded.is_subagent = 0)
+                 OR (turns.is_subagent = excluded.is_subagent
+                     AND codex_observed_earlier(excluded.timestamp, turns.timestamp)))"""
+_TAKE_TURN_METADATA = f"""
+            ({_PREFER_CODEX_PRODUCER})
+            OR (turns.source != 'codex' AND ({_MORE_COMPLETE}))"""
 
 
 def insert_turns(conn, turns):
@@ -624,8 +623,7 @@ def insert_turns(conn, turns):
     the same response appearing in two transcripts (e.g. a subagent's file and
     its parent's) carries identical tallies, so the update is a no-op and the
     first writer's model and is_subagent attribution still stand. Codex lineage
-    replay is the deliberate exception: when a child is discovered before its
-    parent, the later non-subagent producer replaces the replay's attribution.
+    replays defer to the root rollout or the earliest observation by a descendant.
 
     THREE rules decide what may move, not one. This paragraph named only the
     first of them ("only the six token columns move") while text columns
@@ -686,8 +684,9 @@ def insert_turns(conn, turns):
             -- anything at all.
             reasoning_effort = CASE WHEN {_PREFER_CODEX_PRODUCER}
                                     THEN excluded.reasoning_effort
-                                    WHEN turns.reasoning_effort IS NULL
-                                      OR turns.reasoning_effort = ''
+                                    WHEN (turns.source != 'codex'
+                                          OR turns.agent_id IS excluded.agent_id)
+                                     AND NULLIF(turns.reasoning_effort, '') IS NULL
                                     THEN excluded.reasoning_effort
                                     ELSE turns.reasoning_effort END,
             stop_reason      = CASE WHEN turns.stop_reason IS NULL
@@ -735,15 +734,12 @@ def insert_turns(conn, turns):
             -- a SECOND transcript, which must stay a no-op. See _MORE_COMPLETE
             -- above for why a tie on the tally is the ordinary case rather than
             -- the impossible one the first version of this comment claimed.
-            timestamp = CASE WHEN {_PREFER_CODEX_PRODUCER}
-                                  OR {_MORE_COMPLETE}
+            timestamp = CASE WHEN {_TAKE_TURN_METADATA}
                              THEN excluded.timestamp ELSE turns.timestamp END,
-            timestamp_order = CASE WHEN {_PREFER_CODEX_PRODUCER}
-                                        OR {_MORE_COMPLETE}
+            timestamp_order = CASE WHEN {_TAKE_TURN_METADATA}
                                    THEN excluded.timestamp_order
                                    ELSE turns.timestamp_order END,
-            tool_name = CASE WHEN {_PREFER_CODEX_PRODUCER}
-                                  OR {_MORE_COMPLETE}
+            tool_name = CASE WHEN {_TAKE_TURN_METADATA}
                              THEN excluded.tool_name ELSE turns.tool_name END,
             model = CASE WHEN {_PREFER_CODEX_PRODUCER}
                          THEN excluded.model ELSE turns.model END,

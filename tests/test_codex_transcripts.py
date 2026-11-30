@@ -675,6 +675,51 @@ class TestModelAttribution(CodexFixture):
         self.assertEqual([t["model"] for t in turns],
                          ["gpt-5.6-luna", "gpt-5.6-sol"])
 
+    def test_repeating_usage_after_a_switch_keeps_the_producing_model(self):
+        original = "2026-08-05T23:59:00.000Z"
+        repeated = "2026-08-06T00:01:00.000Z"
+        next_turn = "2026-08-06T00:02:00.000Z"
+        prefix = [_session_meta(), _turn_context("gpt-5.6-luna", effort="high"),
+                  _token_count(110, inp=100, out=10, timestamp=original)]
+        path = self.write(prefix)
+        self.scan()
+        self.write([_turn_context("gpt-5.6-sol", timestamp=repeated, effort="low"),
+                    _token_count(110, inp=100, out=10, timestamp=repeated, percent=5),
+                    _token_count(135, inp=20, out=5, timestamp=next_turn)], mtime=2_000_000)
+
+        expected = [("gpt-5.6-luna", "high", 100, original),
+                    ("gpt-5.6-sol", "low", 20, next_turn)]
+        for skip in (0, len(prefix)):
+            with self.subTest(skip_lines=skip):
+                turns = parse_jsonl_file(path, skip_lines=skip)[1]
+                self.assertEqual(
+                    [(t["model"], t["reasoning_effort"], t["input_tokens"], t["timestamp"])
+                     for t in turns], expected)
+
+        self.scan()
+        query = ("SELECT model, reasoning_effort, input_tokens, timestamp "
+                 "FROM turns ORDER BY message_id")
+        self.assertEqual([tuple(row.values()) for row in self.rows(query)], expected)
+        self.assertEqual(self.rows("SELECT observed_at FROM usage_limits_snapshots"),
+                         [{"observed_at": repeated}])
+        self.db = Path(self.tmp) / "full.db"
+        self.scan()
+        self.assertEqual([tuple(row.values()) for row in self.rows(query)], expected)
+
+    def test_an_initially_unknown_model_is_not_inferred_from_a_later_switch(self):
+        prefix = [_session_meta(), _token_count(110, inp=100, out=10)]
+        self.write(prefix)
+        self.scan()
+        self.write([_thread_settings("gpt-5.6-sol"),
+                    _token_count(110, inp=100, out=10),
+                    _token_count(135, inp=20, out=5)], mtime=2_000_000)
+        for db in (self.db, Path(self.tmp) / "full.db"):
+            with self.subTest(db=db.name):
+                self.db = db
+                self.scan()
+                self.assertEqual(self.rows("SELECT model FROM turns ORDER BY message_id"),
+                                 [{"model": ""}, {"model": "gpt-5.6-sol"}])
+
     def test_a_resumed_parse_knows_the_model_from_before_the_split(self):
         """An incremental scan starts mid-file. Without recovering the model in
         force at the split, every appended turn would be attributed to nothing."""

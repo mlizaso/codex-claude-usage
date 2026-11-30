@@ -152,11 +152,11 @@ class ParserFixture(unittest.TestCase):
             return scanner.scan(projects_dir=self.projects, db_path=self.db,
                                 verbose=False)
 
-    def rows(self, sql):
+    def rows(self, sql, *args):
         conn = sqlite3.connect(self.db)
         conn.row_factory = sqlite3.Row
         try:
-            return [dict(r) for r in conn.execute(sql)]
+            return [dict(r) for r in conn.execute(sql, args)]
         finally:
             conn.close()
 
@@ -415,10 +415,7 @@ class TestResumingMidFileMatchesAFullRead(ParserFixture):
             [{"reasoning_effort": "high"}])
 
     def test_codex_resumes_with_the_model_and_effort_in_force(self):
-        """`_context_in_force` re-reads the prefix for exactly this: the model
-        and effort are established on records the appended region does not
-        contain, and attributing the turn to neither is silent misattribution
-        that only ever happens on the incremental path."""
+        """The model and effort for the appended turn are both in the prefix."""
         lines = [_codex_header("t-1"),
                  _codex_turn_context("gpt-5.6-sol", "high"),
                  _codex_token(1000, 10, "2026-08-05T10:00:00.000Z"),
@@ -1079,9 +1076,8 @@ class TestAGrandchildReplayKeepsTheSubagentsClock(ParserFixture):
     CHILD_OWN = "2026-08-05T23:50:30.000Z"
     GRANDCHILD_SPAWNED = "2026-08-06T19:50:00.000Z"
 
-    def _write_lineage(self):
-        """Three rollouts, named so that discovery order is spawn order — which
-        is the property `test_codex_discovery_order` pins and this one assumes."""
+    def _write_lineage(self, child_model="gpt-5.6-sol", child_effort="high"):
+        """Write the three rollouts in their normal discovery order."""
         self.write("codex-a-root.jsonl", [
             _codex_meta(self.ROOT, self.ROOT),
             _codex_turn_context(ts="2026-08-05T09:00:01.000Z"),
@@ -1090,7 +1086,7 @@ class TestAGrandchildReplayKeepsTheSubagentsClock(ParserFixture):
         self.write("codex-b-child.jsonl", [
             _codex_meta(self.CHILD, self.ROOT, parent=self.ROOT,
                         ts=self.CHILD_SPAWNED),
-            _codex_turn_context(ts=self.CHILD_SPAWNED),
+            _codex_turn_context(child_model, child_effort, ts=self.CHILD_SPAWNED),
             _codex_response(1000, 900, 100, self.CHILD_SPAWNED),
             _codex_response(1500, 450, 50, self.CHILD_OWN),
         ])
@@ -1139,6 +1135,26 @@ class TestAGrandchildReplayKeepsTheSubagentsClock(ParserFixture):
         self.assertEqual(self._stored(self.REPLAYED), {
             "timestamp": self.CHILD_OWN, "session_id": self.ROOT,
             "model": "gpt-5.6-sol", "is_subagent": 1, "agent_id": self.CHILD})
+
+    def test_later_discovery_of_the_child_restores_its_own_response(self):
+        self._write_lineage(child_model="gpt-5.6-luna", child_effort="")
+        child = self.projects / "proj" / "codex-b-child.jsonl"
+        offline = child.rename(child.with_suffix(".offline"))
+        self.scan()
+        self.assertEqual(self._stored(self.REPLAYED)["agent_id"], self.GRANDCHILD)
+
+        offline.rename(child)
+        for db in (self.db, Path(self.tmp) / "full.db"):
+            with self.subTest(db=db.name):
+                self.db = db
+                self.scan()
+                self.assertEqual(self._stored(self.REPLAYED), {
+                    "timestamp": self.CHILD_OWN, "session_id": self.ROOT,
+                    "model": "gpt-5.6-luna", "is_subagent": 1, "agent_id": self.CHILD})
+                self.assertEqual(self.rows(
+                    "SELECT reasoning_effort FROM turns WHERE message_id = ?", self.REPLAYED),
+                    [{"reasoning_effort": ""}])
+                self.assertEqual(self.rows("SELECT COUNT(*) AS n FROM turns"), [{"n": 3}])
 
     def test_the_root_threads_response_still_belongs_to_the_root_thread(self):
         """The contrast, and the reason the grandchild had to be added: on this

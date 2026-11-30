@@ -195,6 +195,17 @@ def _cumulative_total(block):
     return value
 
 
+def earlier_usage_observation(incoming, stored):
+    """A replay can have a later clock. Prefer the earliest usable instant."""
+    if not incoming or incoming == stored:
+        return False
+    candidate = parse_instant(incoming)
+    if candidate is None:
+        return False
+    previous = parse_instant(stored)
+    return previous is None or candidate < previous
+
+
 _ROLLOUT_NAME_RE = re.compile(
     r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-"
     r"(?P<uuid>[0-9a-fA-F-]{8,})\.jsonl$"
@@ -285,15 +296,7 @@ def _limit_snapshot(rate_limits, timestamp):
 def _context_from_record(record):
     """The (model, effort) a record establishes; "" for whichever it establishes none of.
 
-    Use one model-context rule for the main loop and resume recovery. Both
-    must honor turn_context and thread_settings_applied.
-
-    Reasoning effort is carried here rather than by a helper of its own for
-    exactly that reason: it lives on the *same* `turn_context` record as the
-    model and is established by the same events, so a second scan rule would be
-    a second chance to drift apart on the incremental path. The two are returned
-    together and each is applied independently by the caller — a record that
-    sets one and not the other must not blank the other.
+    A record can set either field independently of the other.
     """
     if not isinstance(record, dict):
         return "", ""
@@ -317,58 +320,6 @@ def _context_from_record(record):
     return "", ""
 
 
-def _context_in_force(filepath, up_to_line, response_efforts=None, *, root=None):
-    """The (model, effort) last established at or before `up_to_line`.
-
-    Incremental parsing re-reads turn_context records in the prefix to recover
-    the model without persisting a second copy of parser state. A substring
-    prefilter avoids decoding unrelated records.
-
-    When ``response_efforts`` is supplied, also record the first non-empty effort
-    observed for each cumulative response in that prefix. A context change can
-    happen between two emissions of one response; recovering only the latest
-    context would then make a resumed parse disagree with a full parse even
-    though both retain the last emission's tally.
-    """
-    model = ""
-    effort = ""
-    if up_to_line <= 0:
-        return model, effort
-    with _open_transcript(filepath, root=root) as handle:
-        for number, line in enumerate(_iter_jsonl_lines(handle), 1):
-            if number > up_to_line:
-                break
-            if line is None:
-                continue
-            if ('"turn_context"' not in line
-                    and '"thread_settings_applied"' not in line
-                    and (response_efforts is None
-                         or '"token_count"' not in line)):
-                continue
-            record = _load_json_object(line.strip())
-            found_model, found_effort = _context_from_record(record)
-            if found_model:
-                model = found_model
-            if found_effort:
-                effort = found_effort
-            if response_efforts is None or not isinstance(record, dict):
-                continue
-            if (record.get("type") != "event_msg"
-                    or not isinstance(record.get("payload"), dict)
-                    or record["payload"].get("type") != "token_count"):
-                continue
-            info = record["payload"].get("info")
-            if not isinstance(info, dict):
-                continue
-            usage = _usage_from(info.get("last_token_usage"))
-            cumulative = _cumulative_total(info.get("total_token_usage"))
-            if (usage is None or cumulative is None or not effort
-                    or sum(usage.values()) == 0):
-                continue
-            response_efforts.setdefault(cumulative, effort)
-    return model, effort
-
-
 def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
     """Parse one Codex rollout into (sessions, turns, agents, limits, line_count).
 
@@ -380,8 +331,8 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
     Both parsers reach the same scan loop, so a rule that held on only one of
     them would be a hole shaped exactly like whichever source the reader uses.
     """
-    session_meta = {}
     turns = {}          # synthetic message id -> turn
+    prefix_context = {}  # original response attribution before the cursor
     agents = {}
     limit_events = {}
     line_count = 0
@@ -395,18 +346,7 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
     agent_type = ""
     agent_label = ""
     first_ts = last_ts = ""
-    # An incremental parse resumes with whatever model was in force at the split.
-    prefix_reasoning_effort = {}
-    try:
-        model, effort = _context_in_force(
-            filepath, skip_lines, prefix_reasoning_effort, root=root)
-    except Exception as exc:
-        # A prefix read is part of an incremental parse, not an optional hint:
-        # it supplies the model and effort in force at the resume boundary.
-        # Blank attribution followed by a successful tail parse would be
-        # stamped permanently, so fail exactly like a main-stream read instead.
-        raise TranscriptReadError(
-            filepath, exc, ([], [], [], [], 0)) from exc
+    model = effort = ""
     malformed = 0
     first_error = None
 
@@ -423,11 +363,12 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
                 # tail. For a finished rollout that loss is permanent, so the
                 # blast radius of a bad record is contained to the record.
                 try:
+                    in_prefix = line_count <= skip_lines
                     if line is None:
                         # A lost record like any other, and one nothing counted.
                         # Not re-counted when resuming: the read that first
                         # passed this line already reported it.
-                        if line_count > skip_lines:
+                        if not in_prefix:
                             raise _oversized_line_lost()
                         continue
                     raw = line.strip()
@@ -437,8 +378,6 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
                     # the session identity every appended turn is attributed to.
                     interesting = any(token in raw for token in _INTERESTING)
                     if not interesting:
-                        continue
-                    if line_count <= skip_lines and '"session_meta"' not in raw:
                         continue
                     record, undecodable = _decode_json_object(raw)
                     if undecodable is not None:
@@ -497,31 +436,15 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
                                     spawn.get("agent_path"), 512)
                         continue
 
-                    if rtype == "turn_context":
+                    if rtype != "event_msg" or payload.get("type") != "token_count":
                         found_model, found_effort = _context_from_record(record)
-                        if found_model:
-                            model = found_model
-                        if found_effort:
-                            effort = found_effort
-                        continue
-
-                    if rtype != "event_msg":
-                        continue
-                    ptype = payload.get("type")
-
-                    if ptype == "thread_settings_applied":
-                        found_model, found_effort = _context_from_record(record)
-                        if found_model:
-                            model = found_model
-                        if found_effort:
-                            effort = found_effort
-                        continue
-
-                    if ptype != "token_count":
+                        model = found_model or model
+                        effort = found_effort or effort
                         continue
 
                     # Quota updates can arrive before any token usage info.
-                    snapshot = _limit_snapshot(payload.get("rate_limits"), timestamp)
+                    snapshot = (None if in_prefix else
+                                _limit_snapshot(payload.get("rate_limits"), timestamp))
                     if snapshot is not None:
                         # Keep the earliest level and latest reading separately.
                         key = (snapshot["kind"], snapshot["group"],
@@ -559,10 +482,6 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
                         # count; MAX() would neutralise them anyway.
                         continue
 
-                    if timestamp:
-                        first_ts = timestamp_min(first_ts, timestamp)
-                        last_ts = timestamp_max(last_ts, timestamp)
-
                     # The message.id analogue. Two records sharing a LINEAGE and
                     # a cumulative total are the same API response — keyed on
                     # the root session, not on the thread that wrote the record,
@@ -570,20 +489,36 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
                     # spawned thread replays its parent's history verbatim. See
                     # the module docstring.
                     message_id = f"codex:{root_session or own_thread}:{cumulative}"
+                    # A repeated counter still describes the original response,
+                    # even if a later quota observation arrives on another day
+                    # or after the user has switched models.
+                    previous = turns.get(message_id) or prefix_context.get(message_id, {})
+                    response_model = previous.get("model", model)
+                    response_effort = previous.get("reasoning_effort") or effort
+                    response_time = previous.get("timestamp") or timestamp
+                    if earlier_usage_observation(timestamp, response_time):
+                        response_time = timestamp
+                    if in_prefix:
+                        prefix_context[message_id] = {
+                            "model": response_model, "reasoning_effort": response_effort,
+                            "timestamp": response_time}
+                        continue
+                    if response_time:
+                        first_ts = timestamp_min(first_ts, response_time)
+                        last_ts = timestamp_max(last_ts, response_time)
+
                     turn = {
                         "session_id": root_session or own_thread,
-                        "timestamp": timestamp,
-                        "model": model,
+                        "timestamp": response_time,
+                        "model": response_model,
                         "input_tokens": usage["input_tokens"],
                         "output_tokens": usage["output_tokens"],
                         "cache_read_tokens": usage["cache_read_tokens"],
                         "cache_creation_tokens": usage["cache_creation_tokens"],
                         "cache_creation_1h_tokens": usage["cache_creation_1h_tokens"],
                         "reasoning_output_tokens": usage["reasoning_output_tokens"],
-                        # Established by the most recent `turn_context`, exactly like
-                        # `model` beside it. Codex rollouts carry no stop_reason
-                        # analogue, so that column stays '' for this source.
-                        "reasoning_effort": effort,
+                        "reasoning_effort": response_effort,
+                        # Codex rollouts carry no stop_reason analogue.
                         "stop_reason": "",
                         "tool_name": None,
                         "cwd": None,
@@ -605,16 +540,10 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
                         "git_branch": "",
                         "source": "codex",
                     }
-                    previous = turns.get(message_id)
-                    if (previous is not None
-                            and previous.get("reasoning_effort")):
-                        turn["reasoning_effort"] = previous[
-                            "reasoning_effort"]
-                    elif prefix_reasoning_effort.get(cumulative):
-                        turn["reasoning_effort"] = prefix_reasoning_effort[
-                            cumulative]
                     turns[message_id] = turn
                 except Exception as exc:
+                    if in_prefix:
+                        continue  # already reported by the scan that consumed it
                     if not malformed:
                         first_error = exc
                     malformed += 1
@@ -666,12 +595,9 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
         }
     parsed = (sessions, list(turns.values()), list(agents.values()),
               list(limit_events.values()), line_count)
-    # Only a PARTIAL read raises. A file that could not be OPENED has read
-    # nothing, `line_count` is 0, and `scanner._read_nothing_from` already
-    # refuses to stamp it -- that path predates this and is pinned by
-    # `test_an_unreadable_file_still_reports_zero`. What was uncovered is the
-    # stream that failed after yielding lines, where the partial count looked
-    # exactly like a short file.
-    if read_error is not None and line_count > 0:
+    # A failed resume must leave the old cursor in place even when reading
+    # its prefix failed immediately. A failed initial open retains the public
+    # zero-line result; the scanner refuses to stamp a nonempty file with it.
+    if read_error is not None and (line_count > 0 or skip_lines > 0):
         raise TranscriptReadError(filepath, read_error, parsed)
     return parsed

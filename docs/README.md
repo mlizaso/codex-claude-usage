@@ -254,6 +254,11 @@ Scanning is incremental. A saved cursor is reused only when file identity,
 metadata and the previously read prefix still match. A changed prefix is read
 again. The source transcripts are never modified.
 
+Older databases can retain the model, date, or agent previously assigned to a
+replayed Codex response. To recalculate usage from the transcripts you still
+have, set `CODEX_CLAUDE_USAGE_DB` to a new file and run `scan` with your usual
+roots. Keep the original database for pruned sessions and historical quota readings.
+
 The database is derived data. When its schema changes, the application rebuilds
 it and rescans available transcripts. History whose transcripts no longer
 exist cannot be reconstructed. Stop the application or use SQLite's backup API
