@@ -137,6 +137,32 @@ class TestCliReportArithmetic(unittest.TestCase):
         self.assertIn("user/proj", out)
         self._assert_per_turn_pricing(out)
 
+    def test_each_report_uses_one_snapshot_during_a_scan_commit(self):
+        merge_rows = reports._merge_report_rows
+        with contextlib.closing(get_db(self.db_path)) as writer:
+            for command in (cli.cmd_today, cli.cmd_week, cli.cmd_stats):
+                with self.subTest(command=command.__name__):
+                    before = self._run(command)
+                    turn = dict(_turn(command.__name__, "claude-haiku-4-5",
+                                      utc_ts_on_local_day(), out=100),
+                                is_subagent=1, agent_id="worker")
+                    committed = False
+
+                    def merge_during_scan(rows, fields):
+                        nonlocal committed
+                        if not committed:
+                            insert_turns(writer, [turn])
+                            writer.commit()
+                            committed = True
+                        return merge_rows(rows, fields)
+
+                    with mock.patch.object(reports, "_merge_report_rows",
+                                           merge_during_scan):
+                        during = self._run(command)
+
+                    self.assertEqual(during, before)
+                    self.assertNotEqual(self._run(command), before)
+
     def test_cache_tokens_are_priced_at_their_own_rates(self):
         """Cache reads are 10x cheaper than input; cache writes carry a premium."""
         ts = utc_ts_on_local_day(hour=13)

@@ -30,7 +30,7 @@ tests/test_payload_surface.py::TestEveryPayloadSectionHasADeclaredOwner pins
 both halves.
 """
 
-from .localdays import local_day_expr as _local_day
+from .localdays import calendar_timestamp_expr, local_day_expr as _local_day
 from .localdays import local_minute_expr as _local_minute
 from .pricing import (
     LONG_CONTEXT_MODELS,
@@ -43,7 +43,8 @@ from .safejson import (
     optional_dashboard_number as _optional_dashboard_number,
 )
 from .timestamps import (
-    parse_instant, register_timestamp_order, timestamp_compare, timestamp_order,
+    parse_instant, pricing_day_expr, register_timestamp_order,
+    timestamp_compare, timestamp_order,
 )
 
 # Subagent type, with Claude Code's auto-compaction agent named rather than left
@@ -275,7 +276,7 @@ def daily_by_model(conn, source=None):
     daily_rows = conn.execute(f"""
         SELECT
             {_local_day('timestamp')} as day,
-            date(timestamp) as pricing_day,
+            {pricing_day_expr()} as pricing_day,
             COALESCE(NULLIF(source, ''), 'claude') as source,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
             SUM(input_tokens)          as input,
@@ -338,7 +339,7 @@ def effort_by_day_model(conn, source=None):
     rows = conn.execute(f"""
         SELECT
             {_local_day('timestamp')} as day,
-            date(timestamp) as pricing_day,
+            {pricing_day_expr()} as pricing_day,
             COALESCE(NULLIF(source, ''), 'claude') as source,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
             COALESCE(reasoning_effort, '') as effort,
@@ -400,7 +401,7 @@ def stop_reason_by_day_model(conn, source=None):
     rows = conn.execute(f"""
         SELECT
             {_local_day('timestamp')} as day,
-            date(timestamp) as pricing_day,
+            {pricing_day_expr()} as pricing_day,
             COALESCE(NULLIF(source, ''), 'claude') as source,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
             COALESCE(stop_reason, '')  as stop_reason,
@@ -576,7 +577,7 @@ def sessions_all(conn, source=None):
             session_id,
             COALESCE(NULLIF(source, ''), 'claude') as source,
             {_local_day('timestamp')}  as day,
-            date(timestamp) as pricing_day,
+            {pricing_day_expr()} as pricing_day,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
             COALESCE(git_branch, '')   as branch,
             SUM(input_tokens)          as input,
@@ -699,7 +700,7 @@ def project_by_day_model(conn, source=None):
             COALESCE(NULLIF(t.git_branch, ''),
                      NULLIF(s.git_branch, ''), '')          as branch,
             {_local_day('t.timestamp')}                     as day,
-            date(t.timestamp)                               as pricing_day,
+            {pricing_day_expr('t.timestamp')}               as pricing_day,
             COALESCE(NULLIF(t.source, ''), 'claude')        as source,
             COALESCE(NULLIF(t.model, ''), 'unknown')        as model,
             SUM(t.input_tokens)                             as input,
@@ -763,7 +764,7 @@ def subagent_by_type(conn, source=None):
     subagent_daily_rows = conn.execute(f"""
         SELECT
             {_local_day('t.timestamp')}              as day,
-            date(t.timestamp)                        as pricing_day,
+            {pricing_day_expr('t.timestamp')}        as pricing_day,
             {AGENT_TYPE_EXPR}                        as agent_type,
             COALESCE(NULLIF(t.source, ''), 'claude') as source,
             COALESCE(NULLIF(t.model, ''), 'unknown') as model,
@@ -850,8 +851,8 @@ def top_dispatches(conn, source=None):
     # values are ignored by it and fall back to the deterministic text MIN.
     # The resulting UTC spelling is deliberately a canonical display value for
     # this payload rather than a promise to retain one raw source spelling.
-    dispatch_start = (
-        "COALESCE(datetime(MIN(julianday(t.timestamp))), MIN(t.timestamp))")
+    timestamp = calendar_timestamp_expr("t.timestamp")
+    dispatch_start = f"COALESCE(datetime(MIN(julianday({timestamp}))), MIN(t.timestamp))"
     top_dispatch_rows = conn.execute(f"""
         SELECT
             t.agent_id                               as agent_id,
@@ -861,7 +862,7 @@ def top_dispatches(conn, source=None):
             {dispatch_start}                         as start_ts,
             {_local_minute(dispatch_start)}          as start_local,
             {_local_day(dispatch_start)}             as start_day,
-            date(t.timestamp)                          as pricing_day,
+            {pricing_day_expr('t.timestamp')}        as pricing_day,
             SUM(t.input_tokens)                      as input,
             SUM(t.output_tokens)                     as output,
             SUM(t.cache_read_tokens)                 as cache_read,
@@ -905,7 +906,7 @@ def top_dispatches(conn, source=None):
             COALESCE(NULLIF(t.source, ''), 'claude') as source,
             COALESCE(NULLIF(t.model, ''), 'unknown') as model,
             {_local_day('t.timestamp')}              as day,
-            date(t.timestamp)                        as pricing_day,
+            {pricing_day_expr('t.timestamp')}        as pricing_day,
             SUM(t.input_tokens)                      as input,
             SUM(t.output_tokens)                     as output,
             SUM(t.cache_read_tokens)                 as cache_read,
@@ -921,8 +922,8 @@ def top_dispatches(conn, source=None):
         WHERE t.is_subagent = 1 AND t.agent_id IS NOT NULL
 {_scope}        GROUP BY t.agent_id, COALESCE(NULLIF(t.source, ''), 'claude'),
                  COALESCE(NULLIF(t.model, ''), 'unknown'),
-                 {_local_day('t.timestamp')}, date(t.timestamp)
-        ORDER BY t.agent_id, {_local_day('t.timestamp')}, date(t.timestamp)
+                 day, pricing_day
+        ORDER BY t.agent_id, day, pricing_day
     """.format(_scope=_scope), _params).fetchall()
     dispatch_day_rows = _merge_pricing_rows(
         dispatch_day_rows, ("agent_id", "source", "model", "day"))

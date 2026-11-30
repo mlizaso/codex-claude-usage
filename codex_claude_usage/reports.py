@@ -26,7 +26,7 @@ from .pricing import fmt, fmt_cost
 # exists — see AGENTS.md on the two hand-synced local-day copies.
 from .rollups import cost_fields, long_token_sum, normalized_source, source_clause
 from .safetext import terminal_safe
-from .timestamps import timestamp_max, timestamp_min
+from .timestamps import pricing_day_expr, timestamp_max, timestamp_min
 
 # Reports default to Claude, matching the dashboard's own default, unless the
 # database holds only one assistant — then there is nothing to choose between
@@ -201,7 +201,7 @@ def _cmd_today(conn, source=DEFAULT_SOURCE):
     rows = conn.execute(f"""
         SELECT
             COALESCE(NULLIF(model, ''), 'unknown') as model,
-            date(timestamp)            as pricing_day,
+            {pricing_day_expr()}       as pricing_day,
             SUM(input_tokens)          as inp,
             SUM(output_tokens)         as out,
             SUM(cache_read_tokens)     as cr,
@@ -281,7 +281,7 @@ def _cmd_week(conn, source=DEFAULT_SOURCE):
     by_day_model = conn.execute(f"""
         SELECT
             {LOCAL_DAY}                as day,
-            date(timestamp)            as pricing_day,
+            {pricing_day_expr()}       as pricing_day,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
             SUM(input_tokens)          as inp,
             SUM(output_tokens)         as out,
@@ -303,7 +303,7 @@ def _cmd_week(conn, source=DEFAULT_SOURCE):
 
     by_model = conn.execute(f"""
         SELECT
-            date(timestamp)            as pricing_day,
+            {pricing_day_expr()}       as pricing_day,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
             SUM(input_tokens)          as inp,
             SUM(output_tokens)         as out,
@@ -406,9 +406,9 @@ def _cmd_stats(conn, source=DEFAULT_SOURCE):
         last_timestamp = timestamp_max(last_timestamp,
                                        bound["last_timestamp"])
     rendered_bounds = conn.execute(f"""
-        SELECT {local_day_expr("?")} as first,
-               {local_day_expr("?")} as last
-    """, (first_timestamp,) * 4 + (last_timestamp,) * 4).fetchone()
+        SELECT {local_day_expr("?1")} as first,
+               {local_day_expr("?2")} as last
+    """, (first_timestamp, last_timestamp)).fetchone()
     session_info = {
         "sessions": len(session_bounds),
         "first": rendered_bounds["first"],
@@ -430,7 +430,7 @@ def _cmd_stats(conn, source=DEFAULT_SOURCE):
     # By model from turns (each turn has the actual model used)
     by_model = conn.execute(f"""
         SELECT
-            date(timestamp)            as pricing_day,
+            {pricing_day_expr()}       as pricing_day,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
             SUM(input_tokens)          as inp,
             SUM(output_tokens)         as out,

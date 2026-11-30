@@ -95,6 +95,17 @@ def timestamp_order(value):
     return f"3|{raw}"
 
 
+def pricing_day_expr(column="timestamp"):
+    """Group turns by their UTC rate date, including compact ISO offsets.
+
+    Unstamped rows keep the raw instant for the date-aware pricing parser.
+    A malformed stamped value has no effective date and uses the current rate.
+    """
+    order = f"{column}_order"
+    return (f"CASE WHEN substr({order}, 1, 2) = '2|' THEN substr({order}, 3, 10) "
+            f"WHEN {order} = '' THEN {column} END")
+
+
 def timestamp_compare(left, right):
     """Compare timestamp strings by instant, retaining raw values."""
     left_key, right_key = _timestamp_sort_key(left), _timestamp_sort_key(right)

@@ -22,6 +22,16 @@ a day key on the page.
 from datetime import date, timedelta
 
 
+def calendar_timestamp_expr(column):
+    """Give SQLite a calendar timestamp with a numeric offset it can parse."""
+    prefix = f"substr({column}, 1, 10)"
+    return (f"CASE WHEN date({prefix}, '+0 days') IS NOT {prefix} THEN NULL "
+            f"WHEN substr({column}, -5) GLOB '[+-][0-9][0-9][0-9][0-9]' "
+            f"THEN substr({column}, 1, length({column}) - 2) || ':' || substr({column}, -2) "
+            f"WHEN length({column}) > 10 AND substr({column}, -3) GLOB '[+-][0-9][0-9]' "
+            f"THEN {column} || ':00' ELSE {column} END")
+
+
 def local_day_expr(column="timestamp"):
     """SQL for `column`'s local calendar day, as YYYY-MM-DD.
 
@@ -75,9 +85,8 @@ def local_day_expr(column="timestamp"):
     characters the COALESCE below falls back to, by construction, so the gate and
     the fallback cannot drift apart.
     """
-    prefix = f"substr({column}, 1, 10)"
-    return (f"COALESCE(date(CASE WHEN date({prefix}) = {prefix} "
-            f"THEN {column} END, 'localtime'), {prefix})")
+    return (f"COALESCE(date({calendar_timestamp_expr(column)}, 'localtime'), "
+            f"substr({column}, 1, 10))")
 
 
 def local_minute_expr(column):
@@ -101,10 +110,8 @@ def local_minute_expr(column):
 
     Cost rollups use local_day_expr; this display normalization must not
     change their accounting."""
-    prefix = f"substr({column}, 1, 10)"
     return (f"COALESCE(strftime('%Y-%m-%d %H:%M', "
-            f"CASE WHEN date({prefix}) = {prefix} THEN {column} END, "
-            f"'localtime'), "
+            f"{calendar_timestamp_expr(column)}, 'localtime'), "
             f"replace(substr({column}, 1, 16), 'T', ' '))")
 
 

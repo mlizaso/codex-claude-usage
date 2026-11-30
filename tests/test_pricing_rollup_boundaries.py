@@ -8,7 +8,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime
+from datetime import date, datetime
 from unittest.mock import patch
 
 import reports
@@ -397,8 +397,75 @@ class TestRollupPricingAndTimestampBoundaries(unittest.TestCase):
         self.assertIn("Period:           2026-08-01 to 2026-08-02",
                       output.getvalue())
 
+    def test_dispatch_start_preserves_the_bucket_of_an_invalid_timestamp(self):
+        for raw in ("2026-02-31T12:00:00Z", "now"):
+            insert_turns(self.conn, [_turn(raw, "claude-opus-5", raw,
+                                          output_tokens=7, is_subagent=1, agent_id=raw)])
+        dispatches = {row["agent_id"]: row for row in rollups.top_dispatches(self.conn)}
+        self.assertEqual(dispatches["2026-02-31T12:00:00Z"]["start_date"], "2026-02-31")
+        self.assertEqual(dispatches["now"]["start_date"], "now")
+
+    def test_compact_offsets_select_the_same_local_day_and_display_time(self):
+        self._set_tz("UTC")
+        early = "2026-08-22T00:30:00+0200"  # Aug 21, 22:30 UTC
+        late = "2026-08-21T23:15:00-01"     # Aug 22, 00:15 UTC
+        upsert_sessions(self.conn, [_session("same", "claude", "project", early, late)])
+        for stamp, tokens in ((early, 7), ("2026-08-21T23:00:00Z", 5), (late, 11)):
+            insert_turns(self.conn, [_turn(stamp, "claude-opus-5", stamp,
+                                          output_tokens=tokens, is_subagent=1,
+                                          agent_id="worker")])
+
+        rows = rollups.daily_by_model(self.conn)
+        self.assertEqual([(row["day"], row["output"]) for row in rows],
+                         [("2026-08-21", 12), ("2026-08-22", 11)])
+        session, = rollups.sessions_all(self.conn)
+        self.assertEqual(session["last"], "2026-08-22 00:15")
+        dispatch, = rollups.top_dispatches(self.conn)
+        self.assertEqual(dispatch["start"], "2026-08-21 22:30")
+
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(reports, "date") as calendar:
+            calendar.today.return_value = date(2026, 8, 21)
+            reports._cmd_today(self.conn)
+            reports._cmd_stats(self.conn)
+        self.assertRegex(output.getvalue(), r"TOTAL\s+turns=2\s+in=0\s+out=12")
+        self.assertIn("Period:           2026-08-21 to 2026-08-22", output.getvalue())
+
 
 class TestCurrentModelRollupCosts(unittest.TestCase):
+    def test_effective_rates_use_the_utc_instant_of_compact_offsets(self):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        self.addCleanup(conn.close)
+        init_db(conn)
+        before = "2026-08-22T01:30:00+0200"
+        after = "2026-08-22T02:30:00+0200"
+        model = "gpt-5.6-sol"
+        upsert_sessions(conn, [_session("same", "codex", "project", before, after,
+                                        model=model, turns=2)])
+        insert_turns(conn, [_turn(key, model, ts, source="codex", output_tokens=10_000,
+                                  is_subagent=1, agent_id="worker")
+                            for key, ts in (("before", before), ("after", after))])
+
+        for stamped in (True, False):
+            if not stamped:
+                conn.execute("UPDATE turns SET timestamp_order = ''")
+            for project in (rollups.daily_by_model, rollups.effort_by_day_model,
+                            rollups.stop_reason_by_day_model, rollups.project_by_day_model,
+                            rollups.subagent_by_type, rollups.top_dispatches):
+                with self.subTest(query=project.__name__, stamped=stamped):
+                    rows = project(conn, "codex")
+                    # 10k output at $30/M before the UTC boundary, then $20/M.
+                    self.assertAlmostEqual(sum(row["cost"] for row in rows), 0.50)
+            with self.subTest(query="sessions_all", stamped=stamped):
+                session, = rollups.sessions_all(conn, "codex")
+                self.assertAlmostEqual(session["by_model"][0]["cost"], 0.50)
+            with self.subTest(query="stats", stamped=stamped):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    reports._cmd_stats(conn, "codex")
+                self.assertIn("Est. total cost:  $0.5000", output.getvalue())
+
     def test_current_models_keep_per_request_tiers_in_daily_rollups(self):
         with tempfile.TemporaryDirectory() as root:
             conn = sqlite3.connect(os.path.join(root, "usage.db"))

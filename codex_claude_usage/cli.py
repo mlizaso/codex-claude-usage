@@ -369,6 +369,9 @@ def require_db():
         except _refusable() as exc:
             if not _refused(exc):
                 raise
+        # Pin one committed snapshot for the empty notice, source selection and
+        # every report section. Closing the command's connection releases it.
+        conn.execute("BEGIN")
         empty = conn.execute(
             "SELECT NOT EXISTS(SELECT 1 FROM turns)").fetchone()[0]
         if empty:
