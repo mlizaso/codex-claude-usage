@@ -1129,7 +1129,7 @@ def stored_tables(conn):
 # all, and was deliberately not taken: an extra table is evidence the file was
 # written by a build whose queries are not these, and deleting another build's
 # table to keep our own is the interpretation this design exists to refuse.
-def schema_mismatches(conn):
+def schema_mismatches(conn, *, allow_missing_tables=False):
     """Why this database is not the one this build writes; [] if it is.
 
     A *set* comparison per table, in both directions — a missing column and an
@@ -1140,12 +1140,14 @@ def schema_mismatches(conn):
     here relies on. The two processed-file identity columns are the exception:
     their TEXT type is a data-integrity requirement because SQLite otherwise
     coerces an unsigned file identifier past its signed INTEGER limit to REAL.
+    Allow missing tables only when checking an unfinished schema prefix.
     """
     reasons = []
     present = set(stored_tables(conn))
     for table in sorted(EXPECTED_COLUMNS):
         if table not in present:
-            reasons.append(f"table `{table}` is missing")
+            if not allow_missing_tables:
+                reasons.append(f"table `{table}` is missing")
             continue
         table_info = list(conn.execute(f'PRAGMA table_info("{table}")'))
         actual = {r[1] for r in table_info}
@@ -1468,8 +1470,8 @@ def is_a_half_built_database(conn):
 
     - every stored table is one of ours (an extra one is a foreign build, and
       that is the case the rebuild exists for),
-    - every stored table carries exactly this build's columns (a column skew is
-      a different build's `turns`, not an unfinished one), and
+    - every stored table matches the current columns, primary key and required
+      identity-column types, and
     - not one of them holds a row.
 
     **It answers True for a genuinely old but never-scanned database too**, when
@@ -1481,16 +1483,13 @@ def is_a_half_built_database(conn):
 
     Asked under the write lock, so the answer describes the file rather than a
     state that has since moved on. `init_db` then completes the prefix in one
-    transaction. The all-six case cannot reach this function because
-    `rebuild_database` returns first when `schema_mismatches` is empty.
+    transaction.
     """
     present = set(stored_tables(conn))
-    if not present or not present <= set(EXPECTED_COLUMNS):
+    if not present or not present < EXPECTED_COLUMNS.keys():
         return False
-    for table in sorted(present):
-        actual = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')}
-        if actual != EXPECTED_COLUMNS[table]:
-            return False
+    if schema_mismatches(conn, allow_missing_tables=True):
+        return False
     for table in sorted(present):
         if conn.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone() is not None:
             return False

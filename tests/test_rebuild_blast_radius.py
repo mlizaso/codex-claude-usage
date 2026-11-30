@@ -346,6 +346,26 @@ class TestTheExemptionStopsWhereTheDataStarts(unittest.TestCase):
         self.assertTrue(rebuilt)
         self.assertIn("different version", notice)
 
+    def test_empty_tables_keep_the_same_key_and_type_requirements(self):
+        for partial in (True, False):
+            for original, obsolete in (("PRIMARY KEY (source, session_id)",
+                                        "PRIMARY KEY (session_id)"),
+                                       ("st_ino      TEXT", "st_ino      INTEGER")):
+                with self.subTest(partial=partial, obsolete=obsolete):
+                    path = self.dir / f"{partial}-{original.split()[0]}.db"
+                    conn = db.get_db(path)
+                    try:
+                        self.assertIn(original, db.SCHEMA_SQL)
+                        conn.executescript(db.SCHEMA_SQL.replace(original, obsolete))
+                        if partial:
+                            conn.execute("DROP TABLE agents")
+                        with redirect_stderr(io.StringIO()):
+                            rebuilt = db.init_db(conn, path)
+                        self.assertTrue(rebuilt)
+                        self.assertEqual(db.schema_mismatches(conn), [])
+                    finally:
+                        conn.close()
+
     def test_a_file_that_is_not_ours_is_still_refused_outright(self):
         """DD-1's gate sits in front of all of this and must stay in front.
 
