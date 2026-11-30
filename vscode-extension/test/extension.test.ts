@@ -330,6 +330,30 @@ describe("extension startup wiring", () => {
     expect(hooks.persistedPort).toBe(8123);
   });
 
+  it("keeps the last working port when a different port fails to start", async () => {
+    hooks.savedPort = 8123;
+    hooks.settings.port = 9123;
+    hooks.startBehavior = async () => { throw new Error("address already in use"); };
+
+    await startup();
+
+    expect(hooks.resolveStablePortArgs[0]).toEqual([9123, 8123, "127.0.0.1"]);
+    expect(lastCall("setError")?.arg).toContain("address already in use");
+    expect(hooks.persistedPort).toBeUndefined();
+  });
+
+  it("keeps the dashboard open when the working port cannot be saved", async () => {
+    const context = makeContext();
+    context.workspaceState.update = async () => { throw new Error("workspace storage unavailable"); };
+    activate(context);
+
+    await hooks.commands.get("codexClaudeUsage.open")!();
+
+    expect(lastCall("setUrl")?.arg).toContain("http://127.0.0.1:9123/");
+    expect(hooks.disposeCalls).toBe(0);
+    expect(hooks.outputLines.at(-1)).toContain("workspace storage unavailable");
+  });
+
   it("reports the tailored message when no cli.py can be found", async () => {
     rmSync(path.join(extensionDir, "python"), { recursive: true, force: true });
 
@@ -541,11 +565,40 @@ describe("extension startup wiring", () => {
     activate(makeContext());
 
     const rescan = hooks.commands.get("codexClaudeUsage.rescan");
-    await rescan?.();
+    const reveal = vi.fn(async () => undefined);
+    hooks.executeCommand = reveal;
+    await Promise.all([rescan?.(), rescan?.()]);
 
+    expect(reveal).toHaveBeenCalledTimes(1);
     expect(hooks.serverOptions).toHaveLength(1);
     expect(hooks.rescanCalls).toBe(1);
     expect(lastCall("refresh")).toBeDefined();
+  });
+
+  it.each(["succeeds", "fails"])("keeps rescans on the replacement server when the old scan %s", async (outcome) => {
+    await startup();
+    const rescan = hooks.commands.get("codexClaudeUsage.rescan")!;
+    let finishOld!: () => void;
+    hooks.rescanBehavior = () => new Promise<void>((resolve, reject) => {
+      finishOld = outcome === "succeeds" ? resolve : () => reject(new Error("server stopped"));
+    });
+    const oldScan = rescan();
+
+    await hooks.commands.get("codexClaudeUsage.restart")!();
+    let finishNew!: () => void;
+    hooks.rescanBehavior = () => new Promise<void>((resolve) => { finishNew = resolve; });
+    const newScan = rescan();
+    finishOld();
+    await oldScan;
+
+    expect(hooks.rescanCalls).toBe(2);
+    expect(lastCall("refresh")).toBeUndefined();
+    expect(hooks.errorMessages).toEqual([]);
+    const duplicate = rescan();
+    expect(hooks.rescanCalls).toBe(2);
+    finishNew();
+    await Promise.all([newScan, duplicate]);
+    expect(hooks.sidebarCalls.filter((call) => call.method === "refresh")).toHaveLength(1);
   });
 
   it("reports a failed Rescan and does not refresh stale data", async () => {

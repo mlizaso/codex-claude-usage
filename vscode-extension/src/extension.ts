@@ -31,8 +31,10 @@ class Extension {
    * Prevents the double-click orphaned-process race Codex flagged.
    */
   private startupInFlight: Promise<void> | undefined;
-  /** Coalesces command-palette double clicks onto one server-side scan. */
-  private rescanInFlight: Promise<void> | undefined;
+  /** Cold rescans share the initial sidebar reveal before a server exists. */
+  private rescanStartup: Promise<void> | undefined;
+  /** Repeated commands for the same server share its active scan. */
+  private readonly rescans = new WeakMap<ServerManager, Promise<void>>();
   /** Permanent lifecycle fence: no awaited startup may outlive deactivation. */
   private disposed = false;
 
@@ -176,7 +178,6 @@ class Extension {
       const savedPort = this.context.workspaceState.get<number>(LAST_PORT_KEY);
       const port = await resolveStablePort(configuredPort, savedPort, host);
       if (this.disposed) return;
-      void this.context.workspaceState.update(LAST_PORT_KEY, port);
       const baseUrl = `http://${host}:${port}/`;
       // Probe a dashboard-specific endpoint so we don't get fooled by some
       // other localhost service listening on the same port.
@@ -227,6 +228,7 @@ class Extension {
         return;
       }
       this.sidebar.setUrl(url);
+      void this.rememberPort(port);
     } catch (err) {
       if (this.disposed) {
         if (manager && this.server === manager) {
@@ -252,28 +254,41 @@ class Extension {
     }
   }
 
-  /** Trigger an authenticated server-side scan, then reload the iframe. */
-  async rescan(): Promise<void> {
-    if (this.rescanInFlight) return this.rescanInFlight;
-    this.rescanInFlight = this.doRescan().finally(() => {
-      this.rescanInFlight = undefined;
-    });
-    return this.rescanInFlight;
+  private async rememberPort(port: number): Promise<void> {
+    try {
+      await this.context.workspaceState.update(LAST_PORT_KEY, port);
+    } catch (err) {
+      if (!this.disposed) this.output.appendLine(`[ext] could not save dashboard port: ${String(err)}`);
+    }
   }
 
-  private async doRescan(): Promise<void> {
+  /** Trigger an authenticated server-side scan, then reload the iframe. */
+  async rescan(): Promise<void> {
     if (!this.server || this.server.status !== "ready") {
-      await this.openDashboard();
+      this.rescanStartup ??= this.openDashboard().finally(() => {
+        this.rescanStartup = undefined;
+      });
+      await this.rescanStartup;
     }
     const manager = this.server;
     if (!manager || manager.status !== "ready") return;
 
+    const pending = this.rescans.get(manager);
+    if (pending) return pending;
+    const scan = this.doRescan(manager).finally(() => this.rescans.delete(manager));
+    this.rescans.set(manager, scan);
+    return scan;
+  }
+
+  private async doRescan(manager: ServerManager): Promise<void> {
     try {
       this.output.appendLine("[ext] rescanning transcripts…");
       await manager.rescan();
+      if (manager !== this.server) return;
       this.output.appendLine("[ext] rescan complete");
       this.sidebar.refresh();
     } catch (err) {
+      if (manager !== this.server) return;
       const msg = `Rescan failed: ${String((err as Error)?.message ?? err)}`;
       this.output.appendLine(msg);
       void vscode.window.showErrorMessage(msg, "Show Logs").then((choice) => {
