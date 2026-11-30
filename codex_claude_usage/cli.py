@@ -61,19 +61,10 @@ def validate_dashboard_args(host=None, port=None, surface=None):
     ValueError rather than a printed line and an exit. Returns the resolved
     (host, port, surface).
     """
-    from .dashboard import VALID_SURFACES, validate_bind_host
+    from .dashboard import VALID_SURFACES, dashboard_port, validate_bind_host
 
     host = validate_bind_host(host or os.environ.get("HOST", "localhost"))
-    # `is None`, not `or`: 0 has to reach the range check below instead of
-    # falling through to the default, which is how it silently became 8080.
-    given = port if port is not None else os.environ.get("PORT", "8080")
-    named = "--port" if port is not None else "PORT"
-    try:
-        port = int(given)
-    except (TypeError, ValueError):
-        raise ValueError(f"{named} must be a whole number: {terminal_safe(given)}")
-    if not 1 <= port <= 65535:
-        raise ValueError(f"{named} must be between 1 and 65535: {port}")
+    port = dashboard_port(port)
     if surface and surface not in VALID_SURFACES:
         raise ValueError("surface must be one of: " + ", ".join(sorted(VALID_SURFACES)))
     return host, port, surface

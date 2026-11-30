@@ -48,6 +48,7 @@ from .loopback_http import (
     LOOPBACK_HOSTS,
     apply_threshold_write,
     normalized_host,
+    parse_configured_port,
     read_bounded_json_body,
     request_host_is_acceptable,
     request_origin_is_acceptable,
@@ -463,17 +464,6 @@ def serve(host="127.0.0.1", port=DEFAULT_PORT, on_ready=None):
     return server
 
 
-def _parse_cli_port(value, name):
-    """Parse one command-line/environment port before any bind is attempted."""
-    try:
-        port = int(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{name} must be a whole number: {terminal_safe(str(value))}")
-    if not 1 <= port <= 65535:
-        raise ValueError(f"{name} must be between 1 and 65535: {port}")
-    return port
-
-
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     host = "127.0.0.1"
@@ -491,7 +481,7 @@ def main(argv=None):
             return 1
 
     try:
-        port = _parse_cli_port(port_value, port_name)
+        port = parse_configured_port(port_value, port_name)
     except ValueError as exc:
         print(terminal_safe(str(exc)), file=sys.stderr)
         return 1

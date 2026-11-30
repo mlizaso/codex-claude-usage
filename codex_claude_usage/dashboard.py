@@ -35,6 +35,7 @@ from .loopback_http import (
     call_with_total_deadline,
     normalized_host as _normalized_host,
     open_loopback_probe,
+    parse_configured_port,
     read_bounded_json_body,
     request_host_is_acceptable,
     request_origin_is_acceptable,
@@ -1891,6 +1892,12 @@ def port_in_use_lines(host, port):
     return lines
 
 
+def dashboard_port(port=None):
+    if port is None:
+        return parse_configured_port(os.environ.get("PORT", "8080"), "PORT")
+    return parse_configured_port(port, "--port")
+
+
 def serve(host=None, port=None, surface=None, projects_dirs=None, on_ready=None):
     global SURFACE, PROJECTS_DIRS
     if projects_dirs:
@@ -1901,7 +1908,7 @@ def serve(host=None, port=None, surface=None, projects_dirs=None, on_ready=None)
     SURFACE = selected_surface
     host = host or os.environ.get("HOST", "localhost")
     host = validate_bind_host(host)
-    port = port or int(os.environ.get("PORT", "8080"))
+    port = dashboard_port(port)
     server_class = DashboardHTTPServerV6 if host == "::1" else DashboardHTTPServer
     try:
         server = server_class((host, port), DashboardHandler)
@@ -2071,4 +2078,7 @@ if __name__ == "__main__":
             _background_scan, threading.Thread))
     except PortInUseError as exc:
         print("\n".join(exc.lines), file=sys.stderr)
+        sys.exit(1)
+    except ValueError as exc:
+        print(terminal_safe(exc), file=sys.stderr)
         sys.exit(1)

@@ -18,6 +18,7 @@ import io
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -585,6 +586,30 @@ class TestTheSecondWayInRejectsArgumentsItCannotHonour(unittest.TestCase):
         tail = source[source.index('if __name__ == "__main__":'):]
         self.assertIn("cli.py dashboard", tail)
         self.assertIn("file=sys.stderr", tail)
+
+    def test_zero_port_is_rejected_before_binding(self):
+        with mock.patch.dict(os.environ, {"HOST": "localhost", "PORT": "0"}), \
+                mock.patch.object(dashboard, "DashboardHTTPServer",
+                                  side_effect=AssertionError("invalid port reached bind")):
+            with self.assertRaisesRegex(ValueError, "PORT must be between 1 and 65535"):
+                dashboard.serve()
+
+    def test_invalid_environment_port_has_a_single_actionable_error(self):
+        launcher = Path(__file__).resolve().parent.parent / "dashboard.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, HOME=tmp, USERPROFILE=tmp, HOST="localhost",
+                       PORT="65536", PYTHONIOENCODING="utf-8")
+            result = subprocess.run([sys.executable, str(launcher)], env=env,
+                                    capture_output=True, encoding="utf-8", timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.splitlines(), ["PORT must be between 1 and 65535: 65536"])
+
+    def test_explicit_fractional_port_is_not_truncated_to_another_listener(self):
+        with mock.patch.object(dashboard, "DashboardHTTPServer",
+                               side_effect=AssertionError("invalid port reached bind")):
+            with self.assertRaisesRegex(ValueError, "whole number"):
+                dashboard.serve(host="127.0.0.1", port=8123.5)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ import http.server
 import io
 import json
 import math
+import operator
 import re
 import socket
 import sys
@@ -19,6 +20,8 @@ import threading
 import time
 import urllib.request
 from urllib.parse import urlparse
+
+from .safetext import terminal_safe
 
 
 LOOPBACK_HOSTS = frozenset(("localhost", "127.0.0.1", "::1"))
@@ -43,6 +46,19 @@ DEFAULT_MAX_HTTP_CONNECTIONS = 32
 DEFAULT_OVERLOAD_BODY = (
     b'{"error": "too many concurrent connections; retry shortly"}'
 )
+
+
+def parse_configured_port(value, name):
+    """Validate a port supplied on the command line or in the environment."""
+    try:
+        if isinstance(value, (str, bytes, bytearray)):
+            value = int(value)
+        port = operator.index(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a whole number: {terminal_safe(value)}")
+    if not 1 <= port <= 65535:
+        raise ValueError(f"{name} must be between 1 and 65535: {port}")
+    return port
 
 
 class _RefuseProbeRedirects(urllib.request.HTTPRedirectHandler):
