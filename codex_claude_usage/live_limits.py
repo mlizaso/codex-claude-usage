@@ -43,6 +43,8 @@ import threading
 import time
 import urllib.request
 
+from .account import reported_limit_entries
+
 # Discovered from the Claude Code extension bundle, not documented by Anthropic.
 DEFAULT_ENDPOINT = "https://api.anthropic.com/api/oauth/usage"
 ENDPOINT_ENV = "CODEX_CLAUDE_USAGE_LIMITS_URL"
@@ -735,14 +737,16 @@ def _as_cached_block(payload):
         return None
     if isinstance(payload.get("utilization"), dict):
         block = dict(payload)
-    elif isinstance(payload.get("limits"), list) or "five_hour" in payload:
-        block = {"utilization": payload}
     else:
+        block = {"utilization": payload}
+    utilization = block["utilization"]
+    # An explicit empty list can withdraw windows. An unrecognized body cannot
+    # replace the last cached reading, even if it has a familiar wrapper.
+    if utilization.get("limits") != [] and not reported_limit_entries(utilization):
         return None
     # Stamped NOW, because that is what it is: `account.limits_projection`
     # computes the age from this, and inheriting a server-side timestamp would
     # report a live reading as hours old.
-    import time
     block["fetchedAtMs"] = int(time.time() * 1000)
     return block
 

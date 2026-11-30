@@ -634,7 +634,7 @@ def codex_limits_projection(conn, now=None):
         return {"available": False, "reason": "no_codex_usage"}
     rows.sort(key=lambda row: row["observed_at_order"])
 
-    # One window per reset target, keeping its highest observed percentage.
+    # Each duration has its own percentage, even when two windows reset together.
     # used_percent is monotonic within a window, so MAX is not a smoothing choice
     # — it is the only reading immune to a stale replay landing out of order.
     windows = {}
@@ -644,7 +644,8 @@ def codex_limits_projection(conn, now=None):
     plan = ""
     for row in rows:
         latest_reading_ms = max(latest_reading_ms, _dashboard_number(row["fetched_at_ms"]))
-        key = _dashboard_text(row["resets_key"])
+        group = _dashboard_text(row["grp"])
+        key = (group, _dashboard_text(row["resets_key"]))
         observed = _dashboard_text(row["observed_at"])
         observed_order = row["observed_at_order"]
         if not newest or observed_order > newest_order:
@@ -654,8 +655,8 @@ def codex_limits_projection(conn, now=None):
         percent = _dashboard_number(row["percent"])
         if current is None or percent >= current["percent"]:
             windows[key] = {
-                "kind": _dashboard_text(row["grp"]) or "codex",
-                "group": _dashboard_text(row["grp"]),
+                "kind": group or "codex",
+                "group": group,
                 "percent": percent,
                 "severity": _codex_severity(row["severity"]),
                 "resets_at": _dashboard_text(row["resets_at"]),

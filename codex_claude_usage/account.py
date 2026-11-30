@@ -341,6 +341,29 @@ def _window_from_limit(entry, now):
     return projected
 
 
+def reported_limit_entries(utilization):
+    """Window entries recognized by both the cache reader and the live adapter."""
+    if not isinstance(utilization, dict):
+        return []
+    limits = utilization.get("limits")
+    if isinstance(limits, list):
+        fields = {"kind", "group", "percent", "severity", "resets_at",
+                  "scope", "is_active"}
+        entries = [entry for entry in limits
+                   if isinstance(entry, dict) and not fields.isdisjoint(entry)]
+        if entries:
+            return entries
+    # The older five_hour object duplicates the session window when both exist.
+    five_hour = utilization.get("five_hour")
+    if isinstance(five_hour, dict) and ("utilization" in five_hour or "resets_at" in five_hour):
+        return [{
+            "kind": "five_hour", "group": "session", "is_active": True,
+            "percent": five_hour.get("utilization"),
+            "resets_at": five_hour.get("resets_at"),
+        }]
+    return []
+
+
 def limits_projection(config, now=None):
     """The minimal, identity-free view of `cachedUsageUtilization`.
 
@@ -356,29 +379,8 @@ def limits_projection(config, now=None):
     if not isinstance(utilization, dict):
         return {"available": False, "reason": "no_cache"}
 
-    windows = []
-    raw_limits = utilization.get("limits")
-    if isinstance(raw_limits, list):
-        for entry in raw_limits:
-            window = _window_from_limit(entry, now)
-            if window is not None:
-                windows.append(window)
-    if not windows:
-        # limits[] is the canonical list and duplicates five_hour exactly when
-        # both are present, so five_hour is only a fallback for a build that
-        # doesn't emit limits[] at all.
-        five_hour = utilization.get("five_hour")
-        if isinstance(five_hour, dict):
-            window = _window_from_limit({
-                "kind": "five_hour",
-                "group": "session",
-                "percent": five_hour.get("utilization"),
-                "severity": "",
-                "resets_at": five_hour.get("resets_at"),
-                "is_active": True,
-            }, now)
-            if window is not None:
-                windows.append(window)
+    windows = [_window_from_limit(entry, now)
+               for entry in reported_limit_entries(utilization)]
     if not windows:
         return {"available": False, "reason": "no_cache"}
 

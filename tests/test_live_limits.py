@@ -500,6 +500,36 @@ class TestAFailureFallsBackRatherThanBreaking(unittest.TestCase):
                 self.assertIsNone(live_limits.fetch_utilization(
                     env=dict(LIVE_ENV), opener=_opener(payload)))
 
+    def test_an_unrecognised_window_body_preserves_the_cached_reading(self):
+        import account
+
+        config = {"cachedUsageUtilization": dict(SAMPLE, fetchedAtMs=1000)}
+        for body in ({"changed": True}, {"five_hour": None},
+                     {"five_hour": {}}, {"limits": [None, "weekly"]},
+                     {"limits": [{"changed": True}]}):
+            for payload in (body, {"utilization": body}):
+                with self.subTest(payload=payload):
+                    merged, source = live_limits.config_with_live_limits(
+                        config, env=LIVE_ENV, opener=_opener(payload))
+                    self.assertEqual(source, "cache")
+                    projected = account.limits_projection(merged)
+                    self.assertEqual(projected["fetched_at_ms"], 1000)
+                    self.assertEqual([w["percent"] for w in projected["windows"]], [37])
+
+    def test_recognised_live_bodies_replace_the_cached_windows(self):
+        import account
+
+        config = {"cachedUsageUtilization": SAMPLE}
+        for body, expected in (({"limits": []}, []),
+                               ({"limits": [{"changed": True}, {"percent": 0}]}, [0]),
+                               ({"five_hour": {"utilization": 0}}, [0])):
+            with self.subTest(body=body):
+                merged, source = live_limits.config_with_live_limits(
+                    config, env=LIVE_ENV, opener=_opener(body))
+                self.assertEqual(source, "live")
+                windows = account.limits_projection(merged).get("windows", [])
+                self.assertEqual([w["percent"] for w in windows], expected)
+
     def test_an_oversized_body_is_refused(self):
         huge = b'{"utilization":{"limits":[]},"pad":"' + b"x" * (
             live_limits.MAX_RESPONSE_BYTES + 10) + b'"}'

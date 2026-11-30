@@ -295,8 +295,7 @@ class TestThresholdsAreValidatedOnTheWayIn(_Thresholds):
         The payload below is oversized AND holds real keys, so an unbounded
         reader returns them and the assertion fails.
         """
-        keys = {f"claude:w{n}": [50] for n in range(4000)}
-        blob = json.dumps(keys).encode("utf-8")
+        blob = b'{"claude:weekly": [50]}' + b" " * limits_core.MAX_THRESHOLD_FILE_BYTES
         self.assertGreater(len(blob), limits_core.MAX_THRESHOLD_FILE_BYTES,
                            "fixture is not actually oversized")
         limits_core.thresholds_path().write_bytes(blob)
@@ -322,6 +321,20 @@ class TestThresholdsRoundTripAndAreOwnerOnly(_Thresholds):
                                       "claude:weekly": [4]})
         self.assertEqual(limits_core.read_thresholds(),
                          {"claude:session": [30, 80], "claude:weekly": [4]})
+
+    def test_a_valid_unicode_threshold_map_survives_reopening_and_editing(self):
+        thresholds = {
+            limits_core.window_key({"kind": "🌒" * 60, "scope": f"{i}" + "🌞" * 45}): [80]
+            for i in range(limits_core.MAX_TRACKED_WINDOWS)
+        }
+        request_size = len(json.dumps(thresholds, ensure_ascii=False).encode("utf-8"))
+        self.assertLess(request_size, limits_server.MAX_REQUEST_BYTES)
+        self.assertEqual(limits_core.write_thresholds(thresholds), thresholds)
+        self.assertEqual(limits_core.read_thresholds(), thresholds)
+        key = next(iter(thresholds))
+        updated = {**thresholds, key: [35]}
+        self.assertEqual(limits_core.update_thresholds({key: [35]}), updated)
+        self.assertEqual(limits_core.read_thresholds(), updated)
 
     def test_a_patch_preserves_unrelated_windows(self):
         limits_core.write_thresholds({"claude:session": [30],

@@ -65,10 +65,10 @@ KEY_DIGEST_HEX_LENGTH = hashlib.sha256().digest_size * 2
 # ordinary scope-only key without changing the readable spelling of the common
 # source/kind/scope form.
 KEY_DISCRIMINATOR_MARKER = "~d="
-# The settings endpoint accepts at most this much, and the reader applies the
-# same limit before parsing. A hand-edited, synced or otherwise external file
-# must not turn one localhost request into an unbounded allocation.
-MAX_THRESHOLD_FILE_BYTES = 64 * 1024
+# On disk, JSON can use 12 bytes per non-BMP character in a key, plus
+# indentation for all 64 windows and their thresholds. The file reader must
+# accept that representation even when the compact UTF-8 request fits in 64 KiB.
+MAX_THRESHOLD_FILE_BYTES = 128 * 1024
 THRESHOLD_LOCK_WAIT_SECONDS = 5
 # A missing key means "use the shipped default". An explicitly stored empty
 # list means "never notify me for this window", so normalization preserves

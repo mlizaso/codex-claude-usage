@@ -1550,6 +1550,17 @@ console.log(JSON.stringify({input, bounds: getRangeBounds(selectedRange),
         self.assertEqual(projection["windows"][0]["percent"], 3, "the newer window")
         self.assertEqual(len(history), 2, "but both stay in the history")
 
+    def test_two_window_lengths_can_reset_at_the_same_time(self):
+        self.write([_session_meta(),
+                    _token_count(1000, inp=10, out=1, window=300, percent=85),
+                    _token_count(2000, inp=10, out=1, window=10080, percent=23)])
+        self.scan()
+        projection, history = self._project(
+            now=datetime(2026, 8, 6, tzinfo=timezone.utc))
+        self.assertEqual(len(history), 2)
+        self.assertEqual({w["key"]: w["percent"] for w in projection["windows"]},
+                         {"codex:300m": 85, "codex:10080m": 23})
+
     def test_a_snapshot_whose_limit_id_is_not_codex_still_reaches_the_panel(self):
         """`kind` is the routing key — every consumer filters `kind = 'codex'`
         — so taking it from the transcript's own `limit_id` let any other label
