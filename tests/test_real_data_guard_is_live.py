@@ -29,6 +29,9 @@ is matched by name.
 """
 
 import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -63,6 +66,27 @@ class TestTheRealDataGuardIsInstalled(unittest.TestCase):
     def test_the_probe_left_nothing_behind(self):
         self.assertFalse(self.PROBE.exists())
         self.assertFalse(self.PROBE.parent.exists())
+
+    def test_the_guard_recognizes_a_symlinked_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            alias = Path(tmp) / "alias"
+            try:
+                alias.symlink_to(home, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                self.skipTest("directory symlink privilege is unavailable")
+            result = subprocess.run(
+                [sys.executable, "-m", "unittest",
+                 "tests.test_real_data_guard_is_live."
+                 "TestTheRealDataGuardIsInstalled.test_the_audit_hook_is_live"],
+                cwd=Path(__file__).resolve().parents[1],
+                env=dict(os.environ, HOME=str(alias), USERPROFILE=str(alias),
+                         PYTHONIOENCODING="utf-8"),
+                capture_output=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

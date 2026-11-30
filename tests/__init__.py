@@ -38,11 +38,11 @@ from pathlib import Path
 # Docker collection tests explicitly enable it against their own fake transport.
 os.environ["CODEX_CLAUDE_USAGE_DOCKER"] = "0"
 
-# Resolved ONCE, at import, before anything redirects HOME -- so the guard keeps
-# pointing at the real tree even under a fixture that moves it.
-_REAL_HOME = Path(os.path.expanduser("~")).resolve()
-_GUARDED = tuple(str(_REAL_HOME / part) for part in (
-    ".claude", ".codex", "Library/Developer/Xcode/CodingAssistant"))
+# Record both spellings before fixtures redirect HOME. Audit events carry the
+# caller's path, which can still include the home directory's symlink.
+_HOME_PATH = Path.home()
+_GUARDED = tuple(str(home / part) for home in {_HOME_PATH, _HOME_PATH.resolve()}
+                 for part in (".claude", ".codex", "Library/Developer/Xcode/CodingAssistant"))
 
 # Anything but pure reading. O_RDONLY is 0, so this mask is exactly "not a read".
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
