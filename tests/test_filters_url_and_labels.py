@@ -177,7 +177,10 @@ _BOOT = """
   let state = INCOMING_STATE;
   globalThis.history = {
     get state() { return state; },
-    replaceState: (s, t, url) => { state = s; written.push(url); },
+    replaceState: (s, t, url) => {
+      state = s; written.push(url);
+      window.location.search = new URL(url, window.location.href).search;
+    },
   };
   window.location.search = INCOMING_SEARCH;
   window.location.pathname = '/';
@@ -186,8 +189,13 @@ _BOOT = """
       json: async () => ({ state: 'idle', generation: 0 }) };
     if (path === '/api/sources') return { ok: true,
       json: async () => ({ sources: SOURCES_JSON }) };
+    const source = new URL(path, window.location.href).searchParams.get('source');
+    const models = source === 'codex' ? ['gpt-5.4', 'gpt-5.4-mini']
+      : ['claude-opus-4-8', 'claude-haiku-4-5'];
+    const rows = models.map((model, i) => ({source, model, day: localISODate(new Date()),
+      input: 10 + i, output: 0, cache_read: 0, cache_creation: 0, turns: 1}));
     return { ok: true, json: async () => ({ generated_at: 'x',
-      all_models: [], daily_by_model: [], sessions_all: [] }) };
+      all_models: models, daily_by_model: rows, sessions_all: [] }) };
   };
   let chooserShown = false;
   document.getElementById = (id) => ({
@@ -201,14 +209,16 @@ _BOOT = """
     querySelectorAll: () => [], querySelector: () => null,
     closest: () => null, addEventListener: () => {},
     getBoundingClientRect: () => ({ top: 0, height: 0 }) });
-  document.querySelectorAll = () => [];
+  document.querySelectorAll = selector => selector === '#model-checkboxes input'
+    ? allModelsList.map(value => ({value, closest: () => stubEl()})) : [];
   renderStats = () => {}; scheduleAutoRefresh = () => {};
   startPlanLimitsPoll = () => {};
   await start();
   await new Promise(r => setTimeout(r, 0));
   BODY
   await new Promise(r => setTimeout(r, 0));
-  console.log(JSON.stringify({ chooserShown, source: selectedSource,
+  console.log(JSON.stringify({ chooserShown, source: selectedSource, range: selectedRange,
+    sort: [dailySortKey, dailySortDir], rows: lastByModel.map(m => m.model),
     written, state, url: written.length ? written[written.length - 1] : null }));
 })();
 """
@@ -280,6 +290,31 @@ class TestChoosingASourceIsSymmetricAcrossAReload(unittest.TestCase):
                 self.assertFalse(got["chooserShown"],
                                  "an explicit link was ignored")
                 self.assertEqual(got["source"], source)
+
+    def test_choosing_the_same_source_after_reload_restores_its_filters(self):
+        search = "?source=claude&range=all&sort=output.desc&models=" + OPUS
+        got = self.boot(search, {"cuSelfWritten": True}, "await chooseSource('claude');")
+        self.assertTrue(got["chooserShown"])
+        self.assertEqual(got["range"], "all")
+        self.assertEqual(got["sort"], ["output", "desc"])
+        self.assertEqual(got["rows"], [OPUS])
+        self.assertIn("models=" + OPUS, got["url"])
+
+    def test_choosing_or_switching_to_another_source_resets_only_the_models(self):
+        search = "?source=claude&range=all&sort=output.desc&models="
+        for state, action in (
+            ({"cuSelfWritten": True}, "await chooseSource('codex');"),
+            (None, "await setSource('codex');"),
+            (None, "await setSource('codex'); await setSource('claude'); clearAllModels(); "
+                   "await setSource('codex');"),
+        ):
+            with self.subTest(action=action):
+                got = self.boot(search, state, action)
+                self.assertEqual(got["range"], "all")
+                self.assertEqual(got["sort"], ["output", "desc"])
+                self.assertCountEqual(got["rows"], ["gpt-5.4", "gpt-5.4-mini"])
+                self.assertIn("source=codex", got["url"])
+                self.assertNotIn("models=", got["url"])
 
     def test_an_authored_link_survives_the_first_filter_click_for_both(self):
         """`?source=claude` used to be stripped from the address bar by the

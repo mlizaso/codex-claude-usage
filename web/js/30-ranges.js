@@ -2,6 +2,8 @@
 const RANGE_LABELS = { 'today': 'Today', 'week': 'This Week', 'month': 'This Month', 'prev-month': 'Previous Month', '7d': 'Last 7 Days', '30d': 'Last 30 Days', '90d': 'Last 90 Days', 'ytd': 'Year to Date', 'all': 'All Time', 'limit-week': 'This Weekly Limit' };
 const RANGE_TICKS  = { 'today': 1, 'week': 7, 'month': 15, 'prev-month': 15, '7d': 7, '30d': 15, '90d': 13, 'ytd': 12, 'all': 12 };
 const VALID_RANGES = Object.keys(RANGE_LABELS);
+// The first refresh timer is scheduled before any source payload arrives.
+let selectedRange = readURLRange();
 
 // Local calendar date as YYYY-MM-DD. NOT toISOString(), which formats in UTC and
 // shifts the day back in UTC+ timezones (that was the "This Month" bug, #151).

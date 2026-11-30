@@ -52,7 +52,6 @@ function apiFetch(path, options = {}) {
 let rawData = null;
 let selectedModels = new Set();
 let allModelsList = [];
-let selectedRange = '30d';
 // ── Source ─────────────────────────────────────────────────────────────────
 // Which assistant's usage is on screen. One database holds both, discriminated
 // by turns.source, and every rollup in the payload carries it — so filtering

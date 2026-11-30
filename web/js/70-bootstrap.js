@@ -64,7 +64,7 @@ function setSource(source) {
   if (source === selectedSource) return;
   selectedSource = source;
   renderSourceSwitch();
-  updateURL();
+  updateURL(true);
   // Each assistant's history is fetched when you first enter it, not up front.
   // A payload covering both takes seconds to build and half of it would be
   // discarded by the source filter; scoped, you wait for the one you asked for.
@@ -342,7 +342,7 @@ function chooseSource(source) {
   selectedSource = source;
   chosenSource = source;
   renderSourceSwitch();
-  updateURL();
+  updateURL(true);
   return loadSource(source);
 }
 

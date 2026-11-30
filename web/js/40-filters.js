@@ -253,9 +253,20 @@ function readURLSource() {
   return SOURCES.includes(p) ? p : null;
 }
 
-function updateURL() {
-  const allModels = Array.from(document.querySelectorAll('#model-checkboxes input')).map(cb => cb.value);
-  const params = new URLSearchParams();
+function updateURL(choosingSource = false) {
+  // A chooser can precede the first render, and during a switch the controls
+  // still describe the previous assistant. Read the existing URL in both cases.
+  const pendingSource = choosingSource && filterBuiltFor !== selectedSource;
+  const params = new URLSearchParams(pendingSource ? window.location.search : '');
+  if (pendingSource) {
+    const modelSource = filterBuiltFor || params.get('source');
+    if (modelSource && modelSource !== selectedSource) params.delete('models');
+  } else {
+    const allModels = Array.from(document.querySelectorAll('#model-checkboxes input')).map(cb => cb.value);
+    if (selectedRange !== '30d') params.set('range', selectedRange);
+    if (!isDefaultModelSelection(allModels)) params.set('models', Array.from(selectedModels).join(','));
+    if (dailySortKey !== 'day') params.set('sort', dailySortKey + '.' + dailySortDir);
+  }
   // Written for BOTH assistants once the machine holds both. `source` is a
   // default only while there is nothing to choose between; with two histories
   // present, which one is on screen was chosen, and a link that omits it
@@ -265,14 +276,9 @@ function updateURL() {
   // durable for one of the two sources only.
   if (availableSources.length > 1 || selectedSource !== 'claude') {
     params.set('source', selectedSource);
+  } else {
+    params.delete('source');
   }
-  if (selectedRange !== '30d') params.set('range', selectedRange);
-  if (!isDefaultModelSelection(allModels)) params.set('models', Array.from(selectedModels).join(','));
-  // The daily chart's order belongs here for the same reason the range and the
-  // model list do: this URL describes WHAT IS SHOWN, and a chart sorted by
-  // Output is not showing the same thing as one in date order. Omitted at the
-  // default so an unshuffled link stays clean.
-  if (dailySortKey !== 'day') params.set('sort', dailySortKey + '.' + dailySortDir);
   const search = params.toString() ? '?' + params.toString() : '';
   history.replaceState(SELF_WRITTEN_URL, '', window.location.pathname + search + AUTH_FRAGMENT);
 }

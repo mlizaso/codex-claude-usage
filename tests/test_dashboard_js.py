@@ -2615,6 +2615,39 @@ class TestHtmlEscaping(unittest.TestCase):
 class TestAutoRefreshPreference(unittest.TestCase):
     """The interval is a stored preference, so the storage edge cases matter."""
 
+    def test_startup_arms_refresh_for_the_range_in_the_link(self):
+        setup = r"""
+window.location.hash = '#token=' + 'a'.repeat(40);
+localStorage.setItem('cu_refresh_seconds', '15');
+const armed = new Map();
+globalThis.setInterval = (fn, ms) => { armed.set(fn, ms); return fn; };
+globalThis.clearInterval = fn => armed.delete(fn);
+const meta = stubEl();
+const originalElement = document.getElementById;
+document.getElementById = id => id === 'meta' ? meta : originalElement(id);
+const replies = {
+  '/api/scan-status': {state: 'idle', generation: 0},
+  '/api/rescan': {new: 0, updated: 0},
+  '/api/snapshot': {snapshot: null},
+  '/api/sources': {sources: [{source: 'claude', turns: 1}]},
+  '/api/data?source=claude': {generated_at: 'synthetic', all_models: [],
+                              daily_by_model: [], sessions_all: []}
+};
+globalThis.fetch = async path => ({ok: true, status: 200, json: async () => replies[path]});
+"""
+        result = r"""
+setImmediate(() => console.log(JSON.stringify({source: renderedSource, range: selectedRange,
+  interval: armed.get(autoRefreshTick) || 0, meta: meta.innerHTML})));
+"""
+        app = extract_app_script()
+        for date_range, interval in (("prev-month", 0), ("all", 15000)):
+            with self.subTest(date_range=date_range):
+                query = "window.location.search = " + json.dumps("?range=" + date_range) + ";"
+                got = _run_js_source("\n".join((_DOM_STUB, query, setup, app, result)))
+                self.assertEqual((got["source"], got["range"]), ("claude", date_range))
+                self.assertEqual(got["interval"], interval)
+                self.assertEqual("Auto-refresh" in got["meta"], bool(interval))
+
     def test_an_unset_preference_is_the_documented_default(self):
         got = run_js(emit(
             "(() => { localStorage.removeItem(REFRESH_KEY); "
