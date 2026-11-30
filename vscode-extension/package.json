@@ -116,6 +116,11 @@
     "@types/vscode": "1.94.0",
     "@vscode/vsce": "4.0.0",
     "typescript": "5.9.3",
-    "vitest": "4.1.11"
+    "vitest": "4.1.12"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch@10": "11.0.9"
+    }
   }
 }
