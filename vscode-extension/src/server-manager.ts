@@ -44,6 +44,8 @@ export interface ServerManagerOptions {
   /** URL used to probe readiness, e.g. http://127.0.0.1:9000/. */
   url: string;
   output: OutputSink;
+  /** A ready child exited or failed revalidation. Intentional disposal is silent. */
+  onUnavailable?: () => void;
   /** Defaults to node:child_process.spawn. */
   spawnFn?: SpawnFn;
   /** Defaults to the built-in http.get probe. */
@@ -212,6 +214,7 @@ export class ServerManager {
         earlyExitCode = code;
         this._status = this._status === "starting" ? "failed" : "exited";
         this.opts.output.appendLine(`[server] process exited with code ${code}`);
+        if (!exitedEarly) this.opts.onUnavailable?.();
       }
     });
     proc.on("error", (err) => {
@@ -342,11 +345,12 @@ export class ServerManager {
   }
 
   private markChildUnavailable(proc: SpawnedLike | undefined): void {
-    if (this.proc !== proc) return;
+    if (this.proc !== proc || this._status !== "ready") return;
     this._status = "exited";
     // A failed health proof can leave the owned child alive. Release it before
     // this manager or the extension replaces it during the next startup.
     this.dispose();
+    this.opts.onUnavailable?.();
   }
 
   dispose(): void {

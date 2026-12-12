@@ -212,6 +212,10 @@ class Extension {
         args: spawnArgs.args,
         url: probeUrl,
         output: this.toSink(),
+        onUnavailable: () => {
+          if (this.disposed || this.server !== manager) return;
+          this.sidebar.setError("The dashboard server stopped. Run Codex / Claude Usage: Show Logs for details.");
+        },
         apiToken,
         healthToken,
         // Give the isolated Python process and local health endpoint time to
@@ -227,6 +231,7 @@ class Extension {
         }
         return;
       }
+      if (manager.status !== "ready") return;
       this.sidebar.setUrl(url);
       void this.rememberPort(port);
     } catch (err) {
@@ -284,7 +289,7 @@ class Extension {
     try {
       this.output.appendLine("[ext] rescanning transcripts…");
       await manager.rescan();
-      if (manager !== this.server) return;
+      if (manager !== this.server || manager.status !== "ready") return;
       this.output.appendLine("[ext] rescan complete");
       this.sidebar.refresh();
     } catch (err) {

@@ -170,7 +170,35 @@ describe("ServerManager", () => {
     expect(sink.lines.some((l) => l.includes("ready at"))).toBe(true);
   });
 
+  it("reports an unexpected exit of the current ready child only", async () => {
+    const onUnavailable = vi.fn();
+    const next = new FakeProcess();
+    const children = [proc, next];
+    const url = "http://127.0.0.1:9000/";
+    const mgr = new ServerManager({
+      command: "noop",
+      args: [],
+      url,
+      output: sink,
+      spawnFn: readySpawnFactory(url, () => children.shift()!),
+      probeFn: fakeProbe([true]),
+      onUnavailable,
+    });
+
+    await mgr.start();
+    mgr.dispose();
+    await mgr.start();
+    proc.emit("exit", null, "SIGTERM");
+    expect(onUnavailable).not.toHaveBeenCalled();
+    expect(mgr.status).toBe("ready");
+
+    next.emit("exit", 1, null);
+    expect(mgr.status).toBe("exited");
+    expect(onUnavailable).toHaveBeenCalledTimes(1);
+  });
+
   it("fails when the process exits before becoming ready", async () => {
+    const onUnavailable = vi.fn();
     const mgr = new ServerManager({
       command: "noop",
       args: [],
@@ -178,6 +206,7 @@ describe("ServerManager", () => {
       output: sink,
       spawnFn,
       probeFn: fakeProbe([false]),
+      onUnavailable,
       readinessTimeoutMs: 500,
       readinessPollMs: 10,
     });
@@ -186,6 +215,7 @@ describe("ServerManager", () => {
     setTimeout(() => proc.emit("exit", 1, null), 20);
     await expect(startPromise).rejects.toThrow(/exited before becoming ready/);
     expect(mgr.status).toBe("failed");
+    expect(onUnavailable).not.toHaveBeenCalled();
   });
 
   it("fails after the readiness timeout when the probe never succeeds", async () => {
@@ -837,6 +867,7 @@ describe("ServerManager", () => {
     let healthy = true;
     const children: FakeProcess[] = [];
     const post = vi.fn(async () => {});
+    const onUnavailable = vi.fn();
     const url = "http://127.0.0.1:9000/healthz";
     const mgr = new ServerManager({
       command: "noop",
@@ -852,6 +883,7 @@ describe("ServerManager", () => {
       probeFn: async () => healthy,
       childOwnershipFn: () => true,
       rescanFn: post,
+      onUnavailable,
     });
 
     try {
@@ -861,6 +893,8 @@ describe("ServerManager", () => {
       expect(mgr.status).toBe("exited");
       expect(post).not.toHaveBeenCalled();
       expect(children[0].killed).toBe(true);
+      children[0].emit("exit", null, "SIGTERM");
+      expect(onUnavailable).toHaveBeenCalledTimes(1);
 
       healthy = true;
       await mgr.start();
@@ -870,6 +904,7 @@ describe("ServerManager", () => {
       mgr.dispose();
     }
     expect(children.every((child) => child.killed)).toBe(true);
+    expect(onUnavailable).toHaveBeenCalledTimes(1);
   });
 
   it("freshly proves health without giving the probe API authority", async () => {

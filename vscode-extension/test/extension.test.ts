@@ -26,6 +26,7 @@ const hooks = vi.hoisted(() => ({
   executeCommand: (async () => undefined) as (...args: unknown[]) => Promise<unknown>,
   showLogsCalls: 0,
   serverOptions: [] as Array<Record<string, any>>,
+  serverExits: [] as Array<() => void>,
   startBehavior: (async () => {}) as () => Promise<void>,
   rescanBehavior: (async () => {}) as () => Promise<void>,
   rescanCalls: 0,
@@ -100,7 +101,13 @@ vi.mock("../src/sidebar", () => {
 vi.mock("../src/server-manager", () => {
   class ServerManager {
     status = "stopped";
-    constructor(opts: Record<string, any>) { hooks.serverOptions.push(opts); }
+    constructor(opts: Record<string, any>) {
+      hooks.serverOptions.push(opts);
+      hooks.serverExits.push(() => {
+        this.status = "exited";
+        opts.onUnavailable?.();
+      });
+    }
     async start(): Promise<void> { await hooks.startBehavior(); this.status = "ready"; }
     async rescan(): Promise<void> { hooks.rescanCalls++; await hooks.rescanBehavior(); }
     dispose(): void { hooks.disposeCalls++; }
@@ -175,6 +182,7 @@ beforeEach(() => {
   hooks.executeCommand = async () => undefined;
   hooks.showLogsCalls = 0;
   hooks.serverOptions = [];
+  hooks.serverExits = [];
   hooks.startBehavior = async () => {};
   hooks.rescanBehavior = async () => {};
   hooks.rescanCalls = 0;
@@ -316,6 +324,28 @@ describe("extension startup wiring", () => {
     const token = hooks.serverOptions[0].apiToken;
     expect(typeof token).toBe("string");
     expect(lastCall("setUrl")?.arg).toBe(`http://127.0.0.1:9123/#token=${token}`);
+  });
+
+  it("replaces a stopped dashboard with Retry and ignores stale exits", async () => {
+    await startup();
+    hooks.sidebarCalls = [];
+    // A completed scan must not refresh the iframe if its server just exited.
+    hooks.rescanBehavior = async () => { hooks.serverExits[0](); };
+    await hooks.commands.get("codexClaudeUsage.rescan")!();
+    expect(hooks.sidebarCalls).toEqual([
+      { method: "setError", arg: expect.stringContaining("stopped") },
+    ]);
+
+    await hooks.commands.get("codexClaudeUsage.open")!();
+    expect(hooks.serverOptions).toHaveLength(2);
+    expect(lastCall("setUrl")?.arg).toBe(
+      `http://127.0.0.1:9123/#token=${hooks.serverOptions[1].apiToken}`,
+    );
+    hooks.sidebarCalls = [];
+    hooks.serverExits[0]();
+    deactivate();
+    hooks.serverExits[1]();
+    expect(hooks.sidebarCalls).toEqual([]);
   });
 
   it("reuses the saved port and persists the one it settled on", async () => {
