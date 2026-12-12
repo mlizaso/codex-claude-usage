@@ -4707,6 +4707,27 @@ class TestScanProgressIsUnmistakable(unittest.TestCase):
         self.assertEqual(got["busy"], "true")
         self.assertIn("Loading Codex usage", got["text"])
 
+    def test_transient_source_failure_does_not_guess_the_assistant(self):
+        got = run_js(
+            "(async () => {\n" + self.DOM + r"""
+              const loads = [];
+              let retry, attempts = 0;
+              globalThis.setTimeout = fn => { retry = fn; };
+              loadSource = async source => { loads.push(source); };
+              apiFetch = async path => {
+                if (path === '/api/scan-status') return { ok: true, status: 200,
+                  json: async () => ({ state: 'idle', generation: 1 }) };
+                if (++attempts === 1) return { ok: false, status: 500,
+                  json: async () => ({ error: 'database busy' }) };
+                return { ok: true, status: 200,
+                  json: async () => ({ sources: [{ source: 'codex', turns: 1 }] }) };
+              };
+              await start();
+              if (retry) await retry();
+              console.log(JSON.stringify({ loads, attempts }));
+            })();""")
+        self.assertEqual(got, {"loads": ["codex"], "attempts": 2})
+
     def test_a_status_failure_stays_visible_and_retries_without_reading_data(self):
         got = run_js(
             "(async () => {\n" + self.DOM + r"""
@@ -4766,6 +4787,122 @@ class TestScanProgressIsUnmistakable(unittest.TestCase):
         self.assertIsNone(got["busy"])
         self.assertEqual(got["retryDelays"], [],
                          "polling idle status cannot recover a failed scan")
+
+    def test_retry_after_failed_startup_discovers_sources_before_loading(self):
+        for status in (200, 409):
+            with self.subTest(status=status):
+                got = run_js(
+                    "(async () => {\n" + self.DOM + r"""
+                      let retry, scans = 0;
+                      els['rescan-btn'].addEventListener = noop;
+                      els['scan-retry'].addEventListener = (event, fn) => { retry = fn; };
+                      els['source-chooser'] = stubEl();
+                      els['source-chooser'].hidden = true;
+                      initControls();
+                      globalThis.setTimeout = noop;
+                      const calls = [];
+                      const reply = (body, status = 200) =>
+                        ({ status, ok: status === 200, json: async () => body });
+                      apiFetch = async path => {
+                        calls.push(path);
+                        if (path === '/api/snapshot') return reply({ snapshot: null });
+                        if (path === '/api/scan-status') return reply({
+                          state: scans === 1 ? 'failed' : 'idle', generation: scans });
+                        if (path === '/api/rescan') return ++scans === 1
+                          ? reply({ error: 'failed' }, 500) : reply({ new: 1, updated: 0 }, STATUS);
+                        if (path === '/api/sources') return reply({ sources: STATUS === 200
+                          ? [{ source: 'codex', turns: 1 }]
+                          : [{ source: 'claude', turns: 1 }, { source: 'codex', turns: 1 }] });
+                        if (path.startsWith('/api/data?')) return reply({ generated_at: 'live',
+                          all_models: [], daily_by_model: [], sessions_all: [] });
+                        throw new Error(path);
+                      };
+                      await bootDashboard();
+                      const offered = !els['scan-retry'].hidden;
+                      await retry();
+                      console.log(JSON.stringify({ calls, offered, renderedSource,
+                        chooser: !els['source-chooser'].hidden, overlay: !els['load-overlay'].hidden }));
+                    })();""".replace("STATUS", str(status)))
+                self.assertTrue(got["offered"])
+                self.assertEqual(got["calls"].count("/api/rescan"), 2)
+                self.assertIn("/api/sources", got["calls"])
+                self.assertFalse(got["overlay"])
+                self.assertEqual(got["chooser"], status == 409)
+                self.assertEqual(got["renderedSource"], "codex" if status == 200 else None)
+                self.assertEqual([p for p in got["calls"] if p.startswith("/api/data?")],
+                                 ["/api/data?source=codex"] if status == 200 else [])
+
+    def test_a_transient_refresh_failure_retries_only_the_current_data_request(self):
+        got = run_js(
+            "(async () => {\n" + self.DOM + r"""
+              const retries = [];
+              globalThis.setTimeout = (fn, ms) => { if (ms === 3000) retries.push(fn); };
+              let reads = 0;
+              apiFetch = async path => {
+                if (path !== '/api/data?source=claude') throw new Error(path);
+                const failed = ++reads === 2 || reads === 4;
+                return { ok: !failed, status: failed ? 500 : 200, json: async () => failed
+                  ? { error: 'Failed to read the usage database' }
+                  : { generated_at: 'stamp-' + reads, all_models: [],
+                      daily_by_model: [], sessions_all: [] } };
+              };
+              await loadData();
+              await loadData();
+              const pending = { stamp: rawData.generated_at, message: els.meta.innerHTML,
+                overlay: !els['load-overlay'].hidden, retries: retries.length };
+              if (retries.length) retries.shift()();
+              await new Promise(resolve => setImmediate(resolve));
+              const recovered = rawData.generated_at;
+              await loadData();  // another transient error
+              await loadData();  // supersede its pending retry
+              const superseded = retries.length;
+              if (retries.length) retries.shift()();
+              await new Promise(resolve => setImmediate(resolve));
+              console.log(JSON.stringify({ pending, recovered, superseded, reads,
+                final: rawData.generated_at }));
+            })();""")
+        self.assertEqual(got["pending"]["stamp"], "stamp-1")
+        self.assertIn("retrying", got["pending"]["message"])
+        self.assertFalse(got["pending"]["overlay"])
+        self.assertEqual(got["pending"]["retries"], 1)
+        self.assertEqual(got["recovered"], "stamp-3")
+        self.assertEqual(got["superseded"], 1)
+        self.assertEqual(got["reads"], 5)
+        self.assertEqual(got["final"], "stamp-5")
+
+    def test_rescan_finds_a_second_assistant_without_switching_or_asking_again(self):
+        for scan in ("triggerRescan()", "autoRefreshTick()"):
+            with self.subTest(scan=scan):
+                got = run_js(
+                    "(async () => {\n" + self.DOM + r"""
+                      globalThis.setTimeout = noop;
+                      els['source-switch'] = stubEl();
+                      els['source-chooser'] = stubEl();
+                      const sources = [{ source: 'codex', turns: 1 }];
+                      const reads = [];
+                      apiFetch = async path => {
+                        const reply = body => ({ ok: true, status: 200, json: async () => body });
+                        if (path === '/api/scan-status') return reply({ state: 'idle', generation: 1 });
+                        if (path === '/api/sources') return reply({ sources });
+                        if (path === '/api/rescan') {
+                          sources.push({ source: 'claude', turns: 1 });
+                          return reply({ new: 1, updated: 0 });
+                        }
+                        reads.push(path);
+                        return reply({ generated_at: 'live', all_models: [],
+                          daily_by_model: [], sessions_all: [] });
+                      };
+                      await start();
+                      const wasHidden = els['source-switch'].hidden;
+                      await SCAN;
+                      console.log(JSON.stringify({ wasHidden, reads, renderedSource,
+                        shown: !els['source-switch'].hidden, chooser: !els['source-chooser'].hidden }));
+                    })();""".replace("SCAN", scan))
+                self.assertTrue(got["wasHidden"])
+                self.assertTrue(got["shown"])
+                self.assertFalse(got["chooser"])
+                self.assertEqual(got["renderedSource"], "codex")
+                self.assertEqual(got["reads"], ["/api/data?source=codex"] * 2)
 
     def test_a_payload_rejected_across_a_scan_is_retried_only_after_idle(self):
         got = run_js(

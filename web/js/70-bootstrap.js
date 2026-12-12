@@ -517,6 +517,12 @@ async function waitForScanToFinish(showProgressState = true,
   return false;
 }
 
+function setAvailableSources(sources) {
+  sourceTurns = new Map(sources.map(s => [s.source, s.turns]));
+  availableSources = SOURCES.filter(s => (sourceTurns.get(s) || 0) > 0);
+  if (!availableSources.length) availableSources = ['claude'];
+}
+
 async function start() {
   // Registering the background scan happens before its thread starts, so this
   // first cheap request cannot race ahead and accept an incrementally committed
@@ -550,17 +556,20 @@ async function start() {
       // This is the FIRST request the page makes, so an unreadable database is
       // known here — before any chrome is drawn. Answering it now costs the
       // reader one screen instead of a filter bar over twelve empty cards with
-      // a retry notice threaded through them. A transient failure still falls
-      // through to the single-source path and lets loadData retry, which is
-      // what the fresh-install case needs.
+      // a retry notice threaded through them. A missing database returns a
+      // successful empty source list. A failed read tells us nothing about
+      // which assistant to load.
       const body = await resp.json().catch(() => ({}));
       if (body.permanent) { showDatabaseNotice(); return; }
+      throw new Error('HTTP ' + resp.status);
     }
-  } catch (e) { /* fall through to the single-source path */ }
+  } catch (e) {
+    showProgress('Could not check usage sources — retrying…');
+    setTimeout(start, SCAN_STATUS_RETRY_MS);
+    return;
+  }
 
-  sourceTurns = new Map(sources.map(s => [s.source, s.turns]));
-  availableSources = SOURCES.filter(s => (sourceTurns.get(s) || 0) > 0);
-  if (!availableSources.length) availableSources = ['claude'];
+  setAvailableSources(sources);
   renderSourceSwitch();
 
   // With both assistants on the machine, the chooser is the entry view — every
@@ -700,7 +709,26 @@ async function loadData(source, showScanProgressState = true, existingToken = nu
   try {
     if (startupRefresh && !await startupRefresh) return;
     if (!isLatest()) return;
-    const resp = await apiFetch('/api/data?source=' + encodeURIComponent(wanted));
+    // A completed scan invalidates the cache while keeping the old view on
+    // screen. If the switch was hidden, check for a newly imported assistant
+    // before reloading. Keep the active assistant whenever it still exists.
+    let resp;
+    if (availableSources.length === 1 && renderedSource === wanted && !loadedSources.has(wanted)) {
+      const list = await apiFetch('/api/sources');
+      if (list.ok) {
+        const { sources } = await list.json();
+        if (!ownsScreen()) return;
+        setAvailableSources(sources);
+        if (!availableSources.includes(wanted)) {
+          selectedSource = availableSources[0];
+          renderSourceSwitch();
+          return loadData(selectedSource, showScanProgressState);
+        }
+      } else {
+        resp = list;  // The same auth, scan and database failures as /api/data.
+      }
+    }
+    if (!resp) resp = await apiFetch('/api/data?source=' + encodeURIComponent(wanted));
     // A rejected token is not a transient failure — retrying it every three
     // seconds forever cannot succeed, and "Forbidden — retrying…" tells the
     // reader neither what is wrong nor what to do. It is the same situation as
@@ -762,10 +790,12 @@ async function loadData(source, showScanProgressState = true, existingToken = nu
         // none). Keep it visibly provisional instead of revealing it under the
         // newly selected source's title.
         showProgress(message);
-        setTimeout(() => {
-          if (ownsScreen()) loadData(wanted, showScanProgressState, loadToken);
-        }, SCAN_STATUS_RETRY_MS);
       }
+      // A transient read can also fail after a successful scan or while a
+      // saved preview is visible. Retry the read alone, even with refresh off.
+      setTimeout(() => {
+        if (ownsScreen()) loadData(wanted, showScanProgressState, loadToken);
+      }, SCAN_STATUS_RETRY_MS);
       return;
     }
     retryableFailure = false;
@@ -1365,7 +1395,10 @@ const TABLE_ACTIONS = Object.freeze({
 function initControls() {
   document.getElementById('rescan-btn').addEventListener('click', triggerRescan);
   const scanRetry = document.getElementById('scan-retry');
-  if (scanRetry) scanRetry.addEventListener('click', triggerRescan);
+  // The opening scan can fail before we know which assistant to load.
+  // Resume discovery so a retry cannot silently assume Claude.
+  if (scanRetry) scanRetry.addEventListener('click', () =>
+    rawData === null ? bootDashboard() : triggerRescan());
   const themeBtn = document.getElementById('theme-btn');
   if (themeBtn) themeBtn.addEventListener('click', toggleTheme);
   const alertInput = document.getElementById('alert-input');

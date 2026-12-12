@@ -281,15 +281,24 @@ class TestSavedFirstStartup(unittest.TestCase):
 
     def test_failed_calculation_keeps_preview_with_error_status(self):
         got = self.drive(r"""
+          const retries = [];
+          globalThis.setTimeout = (fn, ms) => { if (ms === 3000) retries.push(fn); };
           const boot = bootDashboard(); await settle();
           scan.resolve(reply({new: 0}));
           calculation.resolve(reply({error: 'Could not calculate'}, 500));
           await boot;
-          console.log(JSON.stringify(state()));
+          const pending = state();
+          calculation.promise = Promise.resolve(reply(data('recovered')));
+          for (const retry of retries.splice(0)) retry();
+          await settle();
+          console.log(JSON.stringify({pending, after: state(), calls}));
         """)
-        self.assertEqual(got["marker"], "saved")
-        self.assertIn("Update failed", got["text"])
-        self.assertFalse(got["overlay"])
+        self.assertEqual(got["pending"]["marker"], "saved")
+        self.assertIn("Update failed", got["pending"]["text"])
+        self.assertFalse(got["pending"]["overlay"])
+        self.assertEqual(got["after"]["marker"], "recovered")
+        self.assertFalse(got["after"]["banner"])
+        self.assertEqual(got["calls"].count("POST /api/rescan"), 1)
 
 
 @requires_browser
