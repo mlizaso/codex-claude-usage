@@ -1329,22 +1329,23 @@ def _quoted_identifier(name):
 
 def _database_schema_fingerprint(conn, present):
     """Exact table/column fingerprint for one stable ``present`` observation."""
-    kinds = {
-        row[0]: row[1]
-        for row in conn.execute(
-            "SELECT name, type FROM sqlite_master "
-            "WHERE type IN ('table', 'view', 'trigger') "
-            "AND name NOT LIKE 'sqlite_%'"
-        )
-    }
+    # Only the literal sqlite_ prefix is reserved. LIKE's underscore would
+    # hide user objects such as sqliteNotes from the ownership check.
+    objects = list(conn.execute(
+        "SELECT name, type FROM main.sqlite_master "
+        "WHERE type IN ('table', 'view', 'trigger') AND name NOT GLOB 'sqlite_*'"
+    ))
     names = set(present)
-    if set(kinds) != names or any(kinds[name] != "table" for name in names):
+    if {row[0] for row in objects} != names or any(row[1] != "table" for row in objects):
         return None
+    # table_info omits generated columns. Older SQLite versions predate
+    # both table_xinfo and support for generated columns.
+    pragma = "table_xinfo" if sqlite3.sqlite_version_info >= (3, 26, 0) else "table_info"
     try:
         return frozenset(
             (name, frozenset(
                 row[1] for row in conn.execute(
-                    f"PRAGMA table_info({_quoted_identifier(name)})"
+                    f"PRAGMA main.{pragma}({_quoted_identifier(name)})"
                 )
             ))
             for name in names

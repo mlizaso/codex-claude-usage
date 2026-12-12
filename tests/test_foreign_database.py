@@ -350,6 +350,22 @@ class TestOurOwnDatabasesAreStillRebuilt(unittest.TestCase):
         self.assertEqual(conn.execute("PRAGMA application_id").fetchone()[0], 0)
         conn.close()
 
+    def test_unmarked_release_with_extra_schema_is_not_claimed(self):
+        additions = ["CREATE TABLE sqliteNotes (body TEXT)"]
+        if sqlite3.sqlite_version_info >= (3, 31, 0):
+            additions.append("ALTER TABLE turns ADD COLUMN label AS (session_id)")
+        for ddl in additions:
+            with self.subTest(ddl=ddl), contextlib.closing(sqlite3.connect(":memory:")) as conn:
+                _create_schema(conn, _V1_0_THROUGH_V1_4)
+                conn.execute(ddl)
+                conn.execute("INSERT INTO turns (session_id) VALUES ('keep me')")
+                conn.commit()
+                with self.assertRaises(ForeignDatabaseError):
+                    init_db(conn)
+                self.assertEqual(conn.execute("PRAGMA application_id").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT session_id FROM turns").fetchall(),
+                                 [("keep me",)])
+
     def test_a_foreign_table_that_merely_shares_a_name_is_not_ours(self):
         """`sessions` is one of the commonest table names in the SQL world --
         Laravel, Rails' ActiveRecord::SessionStore, CakePHP -- and the first
