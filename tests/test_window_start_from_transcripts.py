@@ -123,6 +123,16 @@ class TestIdleGapMovesTheWindowStart(WindowStartFixture):
         self.assertGreater(end, self.now)
         self.assertEqual(w["window_start"], _iso(current))
 
+    def test_a_stale_cache_can_span_more_than_64_active_windows(self):
+        reset = self.now - timedelta(days=20)
+        for n in range(65):
+            self.turn(reset + timedelta(hours=6 * n))
+        resumed = self.now - timedelta(hours=1)
+        self.turn(resumed)
+        w = self.window(reset)
+        dashboard_data._correct_window_start(self.conn, w)
+        self.assertEqual(w["window_start"], _iso(resumed))
+
 
 class TestTheCorrectionIsActuallyWired(WindowStartFixture):
     """The tests above drive `_correct_window_start` directly, so they all keep
@@ -173,6 +183,37 @@ class TestTheCorrectionIsActuallyWired(WindowStartFixture):
         window = out["windows"][0]
         self.assertEqual(window["window_start"], _iso(resumed))
         self.assertEqual(window["window_start_source"], "transcripts")
+
+    def test_the_turn_at_reset_counts_regardless_of_its_utc_offset(self):
+        reset = self.now - timedelta(hours=2)
+        self.turn(reset - timedelta(microseconds=1), tokens=999)
+        self.turn(reset.astimezone(timezone(timedelta(hours=-5))), tokens=7)
+        self._limits_with(reset)
+
+        window = dashboard_data.claude_limits(self.conn)["windows"][0]
+        self.assertEqual(window.get("window_start_source"), "transcripts")
+        self.assertEqual(window["window_start"], _iso(reset))
+        self.assertEqual(window["recorded"], {"turns": 1, "tokens": 14})
+
+    def test_a_completed_window_after_idle_time_is_not_counted_again(self):
+        reset = self.now - timedelta(hours=9)
+        self.turn(reset + timedelta(hours=2))
+        self.turn(reset + timedelta(hours=6))
+        self._limits_with(reset)
+
+        window = dashboard_data.claude_limits(self.conn)["windows"][0]
+        self.assertNotIn("window_start", window)
+        self.assertNotIn("window_end", window)
+        self.assertNotIn("recorded", window)
+
+    def test_a_future_turn_neither_opens_a_window_nor_counts_as_usage(self):
+        reset = self.now - timedelta(hours=1)
+        self.turn(self.now + timedelta(days=1))
+        self._limits_with(reset)
+
+        window = dashboard_data.claude_limits(self.conn)["windows"][0]
+        self.assertEqual(window["window_start"], _iso(reset))
+        self.assertEqual(window["recorded"], {"turns": 0, "tokens": 0})
 
     def test_recorded_usage_follows_the_corrected_start(self):
         """End to end: the number the panel prints excludes the closed window's

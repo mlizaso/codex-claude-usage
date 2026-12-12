@@ -2834,6 +2834,18 @@ class TestThePayloadCacheCannotServeStaleData(PayloadCacheTestCase):
     below is the measurement that rules it out rather than an opinion about it.
     """
 
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires time.tzset")
+    def test_changing_local_zone_rebuckets_cached_usage(self):
+        self.addCleanup(time.tzset)
+        with mock.patch.dict(os.environ, TZ="UTC0"):
+            time.tzset()
+            before = get_dashboard_data(self.db_path)
+            os.environ["TZ"] = "HST10"
+            time.tzset()
+            after = get_dashboard_data(self.db_path)
+        self.assertEqual(before["daily_by_model"][0]["day"], "2026-04-08")
+        self.assertEqual(after["daily_by_model"][0]["day"], "2026-04-07")
+
     def test_a_commit_that_leaves_the_file_untouched_still_invalidates(self):
         conn = sqlite3.connect(self.db_path)
         mode = conn.execute("PRAGMA journal_mode").fetchone()[0]

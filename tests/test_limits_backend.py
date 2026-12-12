@@ -347,6 +347,37 @@ class TestThresholdsRoundTripAndAreOwnerOnly(_Thresholds):
         })
         self.assertEqual(limits_core.read_thresholds(), stored)
 
+    def test_a_patch_requires_a_complete_read_of_the_existing_map(self):
+        target = limits_core.thresholds_path()
+        update = {"claude:session": [65]}
+        self.assertEqual(limits_core.update_thresholds(update), update)
+        with mock.patch.object(limits_core, "read_bounded_regular_file",
+                               return_value=None):
+            self.assertEqual(limits_core.read_thresholds(), {})
+            self.assertIsNone(limits_core.update_thresholds({"codex:weekly": [50]}))
+        self.assertEqual(limits_core.read_thresholds(), update)
+        for content in (b'{"codex:weekly":[50]', b'[]',
+                        b'{"codex:weekly":[50],"claude:weekly":[999]}'):
+            with self.subTest(content=content):
+                target.write_bytes(content)
+                self.assertIsNone(limits_core.update_thresholds(update))
+                self.assertEqual(target.read_bytes(), content)
+                # Intentional full replacement can recover a damaged map.
+                self.assertEqual(limits_core.write_thresholds(update), update)
+
+    def test_threshold_writes_refuse_an_oversized_file(self):
+        target = limits_core.thresholds_path()
+        existing = b'{"codex:weekly":[50]}'.ljust(
+            limits_core.MAX_THRESHOLD_FILE_BYTES)
+        update = {"claude:session": [65]}
+        target.write_bytes(existing)
+        self.assertEqual(limits_core.update_thresholds(update),
+                         {"codex:weekly": [50], **update})
+        target.write_bytes(existing + b" ")
+        self.assertIsNone(limits_core.update_thresholds(update))
+        self.assertIsNone(limits_core.write_thresholds(update))
+        self.assertEqual(target.read_bytes(), existing + b" ")
+
     def test_concurrent_patches_share_the_read_modify_write_lock(self):
         """Both readers must not observe the same stale map.
 
@@ -358,7 +389,7 @@ class TestThresholdsRoundTripAndAreOwnerOnly(_Thresholds):
         first_read = threading.Event()
         release_first = threading.Event()
         second_read = threading.Event()
-        real_read = limits_core.read_thresholds
+        real_read = limits_core._read_threshold_file
         reads = 0
         reads_lock = threading.Lock()
 
@@ -376,7 +407,7 @@ class TestThresholdsRoundTripAndAreOwnerOnly(_Thresholds):
             return snapshot
 
         results = []
-        with mock.patch.object(limits_core, "read_thresholds", gated_read):
+        with mock.patch.object(limits_core, "_read_threshold_file", gated_read):
             first = threading.Thread(
                 target=lambda: results.append(
                     limits_core.update_thresholds({"claude:session": [30]})))

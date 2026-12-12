@@ -510,7 +510,7 @@ class TestSubagentReplayIsNotNewUsage(CodexFixture):
     def test_a_replay_reaching_a_response_first_cannot_inflate_it(self):
         """Scan order is `os.walk` order, so the child's copy of a response can
         be stored before the parent's. Either way it is one response with one
-        set of figures — the MAX() merge must be a no-op, not an addition."""
+        set of figures, even after processing the replay again."""
         self._lineage()
         self.scan()
         conn = sqlite3.connect(self.db)
@@ -521,6 +521,27 @@ class TestSubagentReplayIsNotNewUsage(CodexFixture):
         rows = self.rows("SELECT input_tokens, output_tokens FROM turns")
         self.assertEqual(len(rows), 3)
         self.assertEqual(sum(r["input_tokens"] for r in rows), 2450)
+
+    def test_root_usage_and_project_win_in_either_discovery_order(self):
+        for root_first in (True, False):
+            with self.subTest(root_first=root_first):
+                root = "root-" + str(root_first)
+                child = "child-" + str(root_first)
+                producer = [_session_meta(thread=root, cwd="/work/producer", branch="primary"),
+                            _turn_context("gpt-5.6-sol"),
+                            _token_count(110, 100, 10, cached=70, cache_write=20)]
+                replay = [_session_meta(thread=child, root=root, parent=root, subagent=True,
+                                        cwd="/work/child", branch="feature"),
+                          _turn_context("gpt-5.6-sol"), _token_count(110, 100, 10)]
+                files = [(producer, root), (replay, child)]
+                for lines, thread in files if root_first else reversed(files):
+                    self.write(lines, thread=thread)
+                    self.scan()
+                row, = self.rows("SELECT * FROM sessions WHERE session_id = ?", root)
+                self.assertEqual((row["total_input_tokens"], row["total_cache_read"],
+                                  row["total_cache_creation"]), (10, 70, 20))
+                self.assertEqual((row["project_name"], row["git_branch"]),
+                                 ("work/producer", "primary"))
 
     def test_the_session_totals_follow_the_deduplicated_turns(self):
         """Parent and child share one root session, so the lineage's cost is
@@ -980,6 +1001,18 @@ class TestScanIntegration(CodexFixture):
         self.assertEqual(result["updated"], 1)
         self.assertEqual(len(self.rows("SELECT id FROM turns")), 3)
 
+    def test_appended_cache_detail_repartitions_the_same_input(self):
+        self.write([_session_meta(), _turn_context("gpt-5.6-sol"),
+                    _token_count(110, 100, 10, reasoning=9)])
+        self.scan()
+        self.write([_token_count(110, 100, 10, cached=70, cache_write=20, reasoning=4,
+                                 timestamp="2026-08-05T10:00:02Z")], mtime=1_000_001)
+        self.scan()
+        row, = self.rows("SELECT * FROM turns")
+        self.assertEqual((row["input_tokens"], row["cache_read_tokens"],
+                          row["cache_creation_tokens"], row["reasoning_output_tokens"]),
+                         (10, 70, 20, 4))
+
     def test_session_totals_are_recomputed_from_turns(self):
         self.write(self._corpus(), thread="t-1")
         self.scan()
@@ -1353,6 +1386,24 @@ class TestCodexQuotaProjection(CodexFixture):
                     dashboard_data.codex_limit_history(conn))
         finally:
             conn.close()
+
+    def test_a_new_plan_at_the_same_level_is_a_distinct_observation(self):
+        second = json.loads(_token_count(210, 90, 10, percent=40,
+                                         timestamp="2026-08-05T10:01:00Z"))
+        second["payload"]["rate_limits"]["plan_type"] = "plus"
+        self.write([_session_meta(), _token_count(110, 100, 10, percent=40),
+                    json.dumps(second)])
+        self.scan()
+        projection, _ = self._project()
+        self.assertEqual(projection["plan_type"], "plus")
+        self.assertEqual(self.rows("SELECT scope FROM usage_limits_snapshots ORDER BY scope"),
+                         [{"scope": "plus"}, {"scope": "pro"}])
+        # Coming back to the same plan updates the latest reading, while
+        # history still retains the first observation of that level.
+        self.write([_token_count(310, 90, 10, percent=40,
+                                 timestamp="2026-08-05T10:02:00Z")], mtime=1_000_001)
+        self.scan()
+        self.assertEqual(self._project()[0]["plan_type"], "pro")
 
     def test_no_codex_usage_means_no_projection(self):
         conn = sqlite3.connect(self.db)

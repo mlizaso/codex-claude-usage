@@ -420,6 +420,9 @@ def upsert_sessions(conn, sessions):
     for s in sessions:
         source = normalize_source(s.get("source"))
         session_id = s["session_id"]
+        # A child can be discovered before its parent. Its worktree and
+        # branch are fallbacks until the root rollout supplies its own.
+        prefer_root = source == "codex" and s.get("is_root_rollout", False)
         # Check if session exists
         existing = conn.execute(
             "SELECT total_input_tokens, total_output_tokens, total_cache_read, "
@@ -549,7 +552,7 @@ def upsert_sessions(conn, sessions):
                 -- one real project with another merely because a later chunk
                 -- or racing scanner observed a different cwd.
                 project_name = CASE
-                    WHEN COALESCE(project_name, '') IN ('', 'unknown')
+                    WHEN (? OR COALESCE(project_name, '') IN ('', 'unknown'))
                          AND ? NOT IN ('', 'unknown') THEN ?
                     ELSE project_name END,
                 -- Fill-when-blank, the shape `topic` above and
@@ -565,7 +568,7 @@ def upsert_sessions(conn, sessions):
                 -- path-dependence this is fixing on the other one.
                 -- `rollups.project_by_day_model` takes its branch dimension
                 -- straight from here, so this column splits money rows.
-                git_branch = CASE WHEN COALESCE(git_branch, '') = ''
+                git_branch = CASE WHEN COALESCE(git_branch, '') = '' OR ?
                                   THEN ? ELSE git_branch END
             WHERE source = ? AND session_id = ?
         """, (
@@ -575,8 +578,10 @@ def upsert_sessions(conn, sessions):
             s["total_cache_read"], s["total_cache_creation"],
             s.get("total_cache_creation_1h", 0),
             s["turn_count"], model_to_set, topic_to_set,
+            prefer_root,
             s.get("project_name", "unknown"),
             s.get("project_name", "unknown"),
+            prefer_root and bool(s.get("git_branch")),
             s.get("git_branch", ""),
             source, session_id
         ))
@@ -611,32 +616,24 @@ _TAKE_TURN_METADATA = f"""
             ({_PREFER_CODEX_PRODUCER})
             OR (turns.source != 'codex' AND ({_MORE_COMPLETE}))"""
 
+# Claude streaming tallies rise independently. Codex can instead repartition
+# the same input between ordinary, cached and cache-write tokens. Take all
+# counts from one observation, subject to the producer guard below.
+_TOKEN_UPDATES = ",\n            ".join(
+    f"{column} = CASE WHEN turns.source = 'codex' THEN excluded.{column} "
+    f"ELSE MAX(turns.{column}, excluded.{column}) END"
+    for column in ("input_tokens", "output_tokens", "cache_read_tokens",
+                   "cache_creation_tokens", "cache_creation_1h_tokens",
+                   "reasoning_output_tokens")
+)
+
 
 def insert_turns(conn, turns):
     """Insert turns, merging usage per source-qualified message id.
 
-    An incremental scan may stop mid-response. Raise each stored token count
-    to the larger tally for that message so a later complete record repairs
-    the partial value without creating a duplicate turn.
-
-    MAX() is what makes this safe for the other dedup case this index handles:
-    the same response appearing in two transcripts (e.g. a subagent's file and
-    its parent's) carries identical tallies, so the update is a no-op and the
-    first writer's model and is_subagent attribution still stand. Codex lineage
-    replays defer to the root rollout or the earliest observation by a descendant.
-
-    THREE rules decide what may move, not one. This paragraph named only the
-    first of them ("only the six token columns move") while text columns
-    accumulated under the second — `reasoning_effort` and `stop_reason`, then
-    `git_branch`, which is the one that moves money — so a reader checking
-    "what happens to my column on a conflict" against this summary got a wrong
-    answer for three of them. The rules are: the six token columns rise under
-    MAX(); the three text columns fill only when what is stored is blank;
-    `timestamp` and `tool_name` follow the more complete record, which requires
-    agreement about who produced it (see _MORE_COMPLETE). Every other column is
-    the first writer's and never moves. Each rule is spelled out beside the SQL
-    that implements it below — read that, not this summary, which is the copy
-    that goes stale.
+    Claude streams repair partial tallies. Codex uses the last nonempty
+    observation from the same writer, as in a full parse. Across writers
+    the root rollout or earliest descendant observation takes precedence.
     """
     _register_timestamp_functions(conn)
     conn.executemany(f"""
@@ -650,17 +647,7 @@ def insert_turns(conn, turns):
         ON CONFLICT(source, message_id)
             WHERE message_id IS NOT NULL AND message_id != ''
         DO UPDATE SET
-            input_tokens             = MAX(turns.input_tokens, excluded.input_tokens),
-            output_tokens            = MAX(turns.output_tokens, excluded.output_tokens),
-            cache_read_tokens        = MAX(turns.cache_read_tokens, excluded.cache_read_tokens),
-            cache_creation_tokens    = MAX(turns.cache_creation_tokens, excluded.cache_creation_tokens),
-            -- Same monotonic rule as the other four: the 1-hour slice is part
-            -- of the same cumulative streaming tally, so it only ever rises.
-            cache_creation_1h_tokens = MAX(turns.cache_creation_1h_tokens, excluded.cache_creation_1h_tokens),
-            -- Same monotonic rule again. On the Codex side this is what absorbs
-            -- the all-zero phantom that accompanies a duplicate emission: the
-            -- stored row can only ever be raised, never blanked.
-            reasoning_output_tokens  = MAX(turns.reasoning_output_tokens, excluded.reasoning_output_tokens),
+            {_TOKEN_UPDATES},
             -- The three non-token columns that DO move, and the only ones. They
             -- are filled rather than maximised: keep whatever is already stored
             -- unless it is blank, in which case take the incoming value.
@@ -749,6 +736,8 @@ def insert_turns(conn, turns):
                                THEN excluded.is_subagent ELSE turns.is_subagent END,
             agent_id = CASE WHEN {_PREFER_CODEX_PRODUCER}
                             THEN excluded.agent_id ELSE turns.agent_id END
+        WHERE turns.source != 'codex' OR turns.agent_id IS excluded.agent_id
+              OR ({_PREFER_CODEX_PRODUCER})
     """, [
         (t["session_id"], t["timestamp"], timestamp_order(t["timestamp"]),
          t["model"],

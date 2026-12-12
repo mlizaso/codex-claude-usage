@@ -252,6 +252,11 @@ def _threshold_file_lock(path=None):
                 pass
 
 
+def _threshold_scope(window):
+    """Keep saved keys stable when the display scope needs a unique suffix."""
+    return window.get("_threshold_scope") or window.get("scope") or ""
+
+
 def _window_key_parts(window, source):
     """Return fixed-position source/kind/discriminator/scope components."""
     if not isinstance(window, dict):
@@ -261,7 +266,7 @@ def _window_key_parts(window, source):
         kind = _bounded_text(window.get("group") or "").strip()
     if not kind:
         return ()
-    scope = _bounded_text(window.get("scope") or "").strip()
+    scope = _bounded_text(_threshold_scope(window)).strip()
     discriminator = _bounded_text(
         window.get("scope_discriminator") or "").strip()
     source = _bounded_text(source or "claude").strip() or "claude"
@@ -277,7 +282,7 @@ def _legacy_window_key(window, source="claude"):
         kind = _bounded_text(window.get("group") or "", MAX_KEY_LENGTH).strip()
     if not kind:
         return ""
-    scope = _bounded_text(window.get("scope") or "", MAX_KEY_LENGTH).strip()
+    scope = _bounded_text(_threshold_scope(window), MAX_KEY_LENGTH).strip()
     discriminator = _bounded_text(
         window.get("scope_discriminator") or "", MAX_KEY_LENGTH).strip()
     source = _bounded_text(source or "claude", 32).strip() or "claude"
@@ -483,15 +488,8 @@ def normalize_thresholds(raw):
     return out
 
 
-def read_thresholds(path=None):
-    """The stored thresholds, or `{}`. Never raises.
-
-    A missing file is the ordinary first-run state and is not an error. An
-    unreadable or malformed one degrades to "no thresholds configured", which
-    is the same thing the user would see before ever setting one -- the
-    alternative, refusing to serve quota at all because a settings file is
-    damaged, would be a worse answer to a smaller problem.
-    """
+def _read_threshold_file(path):
+    """Return the raw map, {} for a missing file, or None on read failure."""
     target = Path(path) if path is not None else thresholds_path()
     try:
         data = read_bounded_regular_file(
@@ -499,10 +497,20 @@ def read_thresholds(path=None):
             follow_symlinks=False, single_link=True,
         )
         if data is None:
-            return {}
-        return normalize_thresholds(json.loads(data.decode("utf-8")))
+            try:
+                os.lstat(target)
+            except FileNotFoundError:
+                return {}
+            return None
+        raw = json.loads(data.decode("utf-8"))
+        return raw if isinstance(raw, dict) else None
     except (OSError, ValueError, UnicodeError, RecursionError, MemoryError):
-        return {}
+        return None
+
+
+def read_thresholds(path=None):
+    """Keep quota available even when the settings file is damaged."""
+    return normalize_thresholds(_read_threshold_file(path))
 
 
 def _write_thresholds_unlocked(mapping, path=None):
@@ -532,7 +540,8 @@ def _write_thresholds_unlocked(mapping, path=None):
             return True
         except OSError:
             return False
-        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_size <= MAX_THRESHOLD_FILE_BYTES)
 
     try:
         parent_existed = target.parent.exists()
@@ -628,7 +637,14 @@ def update_thresholds(updates, path=None):
         with _threshold_file_lock(path) as locked:
             if not locked:
                 return None
-            current = read_thresholds(path)
+            # A tolerant read could silently replace unrelated settings with
+            # defaults. Only merge when every stored entry can be preserved.
+            raw = _read_threshold_file(path)
+            if raw is None:
+                return None
+            current = normalize_thresholds(raw)
+            if patch_discarded_anything(raw, current):
+                return None
             current.update(cleaned)
             # A strict merge cannot let the tolerant writer truncate an edit.
             if len(current) > MAX_TRACKED_WINDOWS:
@@ -737,7 +753,7 @@ def describe_windows(windows, source="claude", stored=None):
                 and legacy not in new_keys
                 and legacy_targets.get(legacy) == {key}):
             fallback = (legacy,)
-        described.append({
+        entry = {
             **window,
             "key": key,
             "label": window_label(window),
@@ -746,7 +762,9 @@ def describe_windows(windows, source="claude", stored=None):
             # threshold control is omitted.
             "thresholds": (thresholds_for(key, stored, fallback)
                             if key else []),
-        })
+        }
+        entry.pop("_threshold_scope", None)
+        described.append(entry)
     return described
 
 

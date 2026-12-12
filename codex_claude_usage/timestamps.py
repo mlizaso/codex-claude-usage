@@ -95,6 +95,12 @@ def timestamp_order(value):
     return f"3|{raw}"
 
 
+def timestamp_lower_bound(value):
+    """Include every spelling of a valid instant at a range boundary."""
+    key = timestamp_order(value)
+    return key.removesuffix(value) if key.startswith("2|") else key
+
+
 def pricing_day_expr(column="timestamp"):
     """Group turns by their UTC rate date, including compact ISO offsets.
 

@@ -82,6 +82,16 @@ class TestCodexDashboardTimestampOrdering(DashboardTimestampFixture):
 
 
 class TestClaudeWindowStartTimestampOrdering(DashboardTimestampFixture):
+    def test_usage_includes_all_spellings_of_the_opening_instant(self):
+        reset = datetime.now(timezone.utc) - timedelta(hours=2)
+        self.turn(self.with_offset(reset, -5), "stamped", "claude")
+        self.turn(reset.isoformat(), "unstamped", "claude")
+        self.turn(self.with_offset(reset - timedelta(microseconds=1), 3), "early", "claude")
+        self.conn.execute("UPDATE turns SET timestamp_order = timestamp_order(timestamp) "
+                          "WHERE message_id = 'stamped'")
+        self.assertEqual(dashboard_data.usage_since(self.conn, reset.isoformat()),
+                         {"turns": 2, "tokens": 4})
+
     def test_window_start_uses_earliest_instant_not_lexical_min(self):
         reset = datetime.now(timezone.utc).replace(microsecond=0) \
             - timedelta(hours=3)

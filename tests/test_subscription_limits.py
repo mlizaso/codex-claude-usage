@@ -29,8 +29,10 @@ from pathlib import Path
 from unittest import mock
 
 import account
+import dashboard_data
 import db
 import limits_core
+import limits_server
 from codex_claude_usage import safefile
 import scanner
 from tests.test_dashboard_js import emit, requires_node, run_js
@@ -570,6 +572,50 @@ class TestSnapshotHistory(unittest.TestCase):
             scanner.record_limit_snapshot(
                 self.conn, account.snapshot_rows(FULL_CONFIG, observed, now=NOW))
         self.assertEqual(len(self._rows()), 2)
+
+    def test_same_named_windows_keep_separate_settings_labels_and_history(self):
+        base = FULL_CONFIG["cachedUsageUtilization"]["utilization"]["limits"][1]
+        first = {"model": {"id": "model-a", "display_name": "Opus"},
+                 "surface": "claude_code"}
+        second = {"model": {"id": "model-b", "display_name": "Opus"},
+                  "surface": "claude_code"}
+        # Existing keys use the original surface suffix even when two models
+        # on that surface need further disambiguation in the UI and history.
+        second_key = "claude:weekly_scoped:~d=a052b8f56b2a:Opus · Claude Code"
+        for scope, first_key in (
+                (first, "claude:weekly_scoped:~d=becb8c439992:Opus · Claude Code"),
+                ({"model": {"display_name": "Opus"}}, "claude:weekly_scoped:Opus")):
+            with self.subTest(scope=scope):
+                self.conn.execute("DELETE FROM usage_limits_snapshots")
+                limits = [{**base, "scope": scope}, {**base, "scope": second}]
+                config = {"cachedUsageUtilization": {"utilization": {"limits": limits}}}
+                stored = {first_key: [30], second_key: [75]}
+                for _ in range(2):
+                    projection = account.limits_projection(config, now=NOW)
+                    windows = projection["windows"]
+                    with (
+                        mock.patch.object(dashboard_data, "_limits_payload", return_value=projection),
+                        mock.patch.object(account, "read_config", return_value=config),
+                        mock.patch.object(account, "detect_auth_mode", return_value="subscription"),
+                        mock.patch.object(limits_server.live_limits, "enabled", return_value=False),
+                        mock.patch.object(limits_core, "read_thresholds", return_value=stored),
+                    ):
+                        payload = dashboard_data.claude_limits(self.conn)
+                        standalone = limits_server.limits_payload(now=NOW)
+                    shown = payload["windows"]
+                    self.assertEqual({w["key"]: w["thresholds"] for w in shown}, stored)
+                    self.assertEqual(payload["orphaned"], {})
+                    self.assertEqual(standalone["windows"], shown)
+                    self.assertEqual(standalone["orphaned"], {})
+                    self.assertEqual(len({w["label"] for w in shown}), 2)
+                    self.assertNotIn("_threshold_scope", json.dumps(shown))
+                    rows = account.snapshot_rows(config, OBSERVED, now=NOW)
+                    scanner.record_limit_snapshot(self.conn, rows)
+                    self.assertEqual(len(self._rows()), 2)
+                    blob = json.dumps([windows, shown, rows])
+                    for private in ("model-a", "model-b", "claude_code"):
+                        self.assertNotIn(private, blob)
+                    limits.reverse()
 
     def test_the_first_observation_of_each_level_is_the_one_kept(self):
         scanner.record_limit_snapshot(self.conn, account.snapshot_rows(

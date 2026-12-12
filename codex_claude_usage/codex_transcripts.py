@@ -447,7 +447,7 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
                                 _limit_snapshot(payload.get("rate_limits"), timestamp))
                     if snapshot is not None:
                         # Keep the earliest level and latest reading separately.
-                        key = (snapshot["kind"], snapshot["group"],
+                        key = (snapshot["kind"], snapshot["group"], snapshot["plan_type"],
                                snapshot["percent"], snapshot["resets_at_epoch"])
                         previous = limit_events.get(key)
                         latest = timestamp
@@ -479,7 +479,7 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
                     if billable == 0:
                         # The all-zero phantom records that accompany a duplicate
                         # emission. Dropping them here keeps them out of the turn
-                        # count; MAX() would neutralise them anyway.
+                        # count and prevents them replacing real usage.
                         continue
 
                     # The message.id analogue. Two records sharing a LINEAGE and
@@ -573,6 +573,7 @@ def parse_jsonl_file(filepath, skip_lines=0, verbose=True, *, root=None):
     if turns or root_session:
         sessions.append({
             "session_id": root_session or own_thread,
+            "is_root_rollout": seen_own_header and not is_subagent and root_session == own_thread,
             "project_name": project_name,
             "first_timestamp": first_ts,
             "last_timestamp": last_ts,

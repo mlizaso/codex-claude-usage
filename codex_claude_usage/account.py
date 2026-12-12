@@ -32,6 +32,7 @@ supposed to have and still raised on the first division that touched it.
 import hashlib
 import json
 import os
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -394,15 +395,27 @@ def limits_projection(config, now=None):
                window.get("scope") or "")
         visible.setdefault(key, []).append(window)
     for same_name in visible.values():
-        identities = {w.get("_scope_identity") for w in same_name
-                      if w.get("_scope_identity")}
-        if len(same_name) > 1 and len(identities) > 1:
-            for window in same_name:
-                if window.get("_scope_identity"):
-                    window["scope_discriminator"] = window["_scope_identity"]
-                    suffix = (window.get("_scope_suffix")
-                              or window["_scope_identity"][:6])
-                    window["scope"] = f"{window['scope']} · {suffix}"
+        # A display-only entry keeps the plain name. Count it so a model
+        # with a known identity cannot take that same threshold key.
+        suffixes = {
+            w["_scope_identity"]: w["_scope_suffix"] or w["_scope_identity"][:6]
+            for w in same_name
+        }
+        if len(suffixes) < 2:
+            continue
+        counts = Counter(suffixes.values())
+        for window in same_name:
+            identity = window["_scope_identity"]
+            if not identity:
+                continue
+            window["scope_discriminator"] = identity
+            suffix = suffixes[identity]
+            if counts[suffix] > 1:
+                # Same surface, different models. History and labels need
+                # distinct scopes, but existing keys already include the hash.
+                window["_threshold_scope"] = f"{window['scope']} · {suffix}"
+                suffix = identity
+            window["scope"] = f"{window['scope']} · {suffix}"
     for window in windows:
         window.pop("_scope_identity", None)
         window.pop("_scope_suffix", None)

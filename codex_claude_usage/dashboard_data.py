@@ -79,7 +79,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import account
@@ -99,7 +99,7 @@ from .db import (BUSY_TIMEOUT_MS, DB_PATH, connect_existing_db,
 from .localdays import local_day_expr as _local_day
 from .localdays import local_minute_expr as _local_minute
 from . import rollups
-from .timestamps import register_timestamp_order, timestamp_compare, timestamp_order
+from .timestamps import register_timestamp_order, timestamp_lower_bound
 from .timestamps import parse_instant as _parse_utc
 from .safejson import (
     dashboard_number as _dashboard_number,
@@ -387,9 +387,12 @@ def _database_identity(db_path):
         info = os.stat(cache_path)
     except OSError:
         return None
+    # The same rows can fall on different local days after a zone change.
+    local = time.localtime()
     return (cache_path, info.st_dev, info.st_ino,
             info.st_size, info.st_mtime_ns,
-            _cache_component_equivalence(cache_path))
+            _cache_component_equivalence(cache_path),
+            os.environ.get("TZ"), local.tm_zone, local.tm_gmtoff)
 
 
 def _database_version(identity):
@@ -642,15 +645,24 @@ def codex_limits_projection(conn, now=None):
     newest_order = ""
     latest_reading_ms = 0
     plan = ""
+    plan_reading_ms = 0
     for row in rows:
-        latest_reading_ms = max(latest_reading_ms, _dashboard_number(row["fetched_at_ms"]))
+        reading_ms = _dashboard_number(row["fetched_at_ms"])
+        latest_reading_ms = max(latest_reading_ms, reading_ms)
         group = _dashboard_text(row["grp"])
         key = (group, _dashboard_text(row["resets_key"]))
         observed = _dashboard_text(row["observed_at"])
         observed_order = row["observed_at_order"]
         if not newest or observed_order > newest_order:
             newest, newest_order = observed, observed_order
-        plan = _dashboard_text(row["scope"]) or plan
+        # A plan can recur at an existing percentage. Its first observation
+        # stays in history while its latest reading determines the plan label.
+        scope = _dashboard_text(row["scope"])
+        if scope:
+            if not reading_ms and (instant := _parse_utc(observed)) is not None:
+                reading_ms = int(instant.timestamp() * 1000)
+            if reading_ms >= plan_reading_ms:
+                plan, plan_reading_ms = scope, reading_ms
         current = windows.get(key)
         percent = _dashboard_number(row["percent"])
         if current is None or percent >= current["percent"]:
@@ -776,11 +788,12 @@ def codex_limit_history(conn):
 
 
 def usage_since(conn, started_at, source="claude"):
-    """Turns and tokens recorded here since `started_at`. Never raises."""
+    """Turns and tokens from `started_at` through now. Never raises."""
     if not started_at:
         return None
     try:
         _register_timestamp_order(conn)
+        after_now = datetime.now(timezone.utc) + timedelta(microseconds=1)
         row = conn.execute(
             "SELECT COUNT(*) AS turns, "
             "COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens "
@@ -788,8 +801,11 @@ def usage_since(conn, started_at, source="claude"):
             "FROM turns "
             "WHERE COALESCE(NULLIF(source, ''), 'claude') = ? "
             "AND COALESCE(NULLIF(timestamp_order, ''), "
-            "            timestamp_order(timestamp)) >= ?",
-            (source, timestamp_order(started_at))).fetchone()
+            "            timestamp_order(timestamp)) >= ? "
+            "AND COALESCE(NULLIF(timestamp_order, ''), "
+            "            timestamp_order(timestamp)) < ?",
+            (source, timestamp_lower_bound(started_at),
+             timestamp_lower_bound(after_now.isoformat()))).fetchone()
     except Exception:
         return None
     return {"turns": _dashboard_number(row["turns"]),
@@ -856,14 +872,14 @@ def claude_limits(conn, env=None):
     # other, and it is the same failure mode the single `PRICING` table and the
     # single `local_day_expr` exist to prevent.
     stored = limits_core.read_thresholds()
-    payload["windows"] = limits_core.describe_windows(
-        payload.get("windows") or [], "claude", stored)
+    windows = payload.get("windows") or []
+    payload["windows"] = limits_core.describe_windows(windows, "claude", stored)
     # Configured windows the cache is not currently reporting. Kept and shown,
     # because a stale cache is the ordinary case and an alert the user set must
     # not become invisible just because Claude Code has not refreshed.
     payload["orphaned"] = limits_core.orphaned_thresholds(
         stored,
-        limits_core.live_threshold_keys(payload.get("windows") or [], "claude"),
+        limits_core.live_threshold_keys(windows, "claude"),
         source="claude")
     return payload
 
@@ -890,8 +906,6 @@ def _correct_window_start(conn, window):
     you are not in a window at all, and the projection is left exactly as it was
     rather than replaced by a guess.
     """
-    from datetime import timedelta
-
     _register_timestamp_order(conn)
 
     reset = _parse_utc(window.get("resets_at"))
@@ -909,29 +923,14 @@ def _correct_window_start(conn, window):
         "timestamp_order(timestamp)) FROM turns "
         "WHERE COALESCE(NULLIF(source, ''), 'claude') = 'claude'")]
     turns.sort(key=lambda row: row[1])
-    cursor = 0
-    # A week of five-hour windows is 34; the bound only stops a pathological
-    # clock from spinning, exactly as current_window_bounds' own loop does.
-    for _ in range(64):
-        boundary_text = boundary.isoformat()
-        while (cursor < len(turns)
-               and timestamp_compare(turns[cursor][0], boundary_text) < 0):
-            cursor += 1
-        first = _parse_utc(
-            turns[cursor][0] if cursor < len(turns) else None)
-        if first is None:
-            return
-        # `first + step` is its own way to fail, and the parse being hardened
-        # does not cover it: `first` is a raw transcript timestamp bounded only
-        # in length, so a year-9999 turn leaves `datetime`'s range on the way to
-        # the window end — from `9999-12-31T23:59:59Z`, the plain UTC form both
-        # assistants actually write, not from an exotic offset. This is the same
-        # arithmetic `account.current_window_bounds` already guards, and its test
-        # records why the guard has to be on the addition: "the overflow is in
-        # `reset + step`, *before* the anti-spin loop". Uncaught it escaped
-        # `claude_limits` into `_collect_dashboard_data`, which has none, and
-        # answered `GET /api/data` with 500 for the whole page. Giving up is the
-        # documented answer for an instant we cannot place.
+    # Each turn is visited at most once, even for a months-old cache.
+    lower = timestamp_lower_bound(boundary.isoformat())
+    for timestamp, order in turns:
+        if order < lower:
+            continue
+        first = _parse_utc(timestamp)
+        if first is None or first > now:
+            break
         try:
             end = first + step
         except (OverflowError, OSError):
@@ -942,6 +941,13 @@ def _correct_window_start(conn, window):
             window["window_start_source"] = "transcripts"
             return
         boundary = end
+        lower = timestamp_lower_bound(boundary.isoformat())
+
+    if boundary > reset:
+        # The last observed window has closed. Reusing the projected grid
+        # here would count that window's final turns a second time.
+        window.pop("window_start", None)
+        window.pop("window_end", None)
 
 
 def available_sources(db_path=None):
@@ -979,10 +985,7 @@ def available_sources(db_path=None):
     if conn is None:
         invalidate_payload_cache(db_path)
         return []
-    # Not sqlite3's 5 s default: admission can take the write lock, which
-    # a concurrent scan's end-of-scan reconciliation holds for seconds on a real
-    # corpus. This is the FIRST request the page makes and it has no retry, so a
-    # timeout here costs the whole source list for that page load.
+    # Admission can wait for a concurrent scan's end-of-scan reconciliation.
     try:
         conn.row_factory = sqlite3.Row
         # `db_path`, so a rebuild's stderr notice can name the file it threw
